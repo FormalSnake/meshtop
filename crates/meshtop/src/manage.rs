@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use meshtop_core::registry::Registry;
-use meshtop_core::{config, hosts, jobs, memory, paths, services, skills, worktrees};
+use meshtop_core::{config, hosts, jobs, memory, paths, services, skills, who, worktrees};
 
 pub(crate) fn print_json<T: serde::Serialize>(v: &T) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(v)?);
@@ -1207,4 +1207,56 @@ pub fn worktrees_cmd(cmd: WorktreesCmd) -> Result<i32> {
 
 fn flag_args(flags: &[(bool, &str)]) -> Vec<String> {
     flags.iter().filter(|(b, _)| *b).map(|(_, f)| f.to_string()).collect()
+}
+
+// ---- who -----------------------------------------------------------------
+
+pub const WHO_SCHEMA: &str = "meshtop.who/1";
+
+pub(crate) fn bytes(n: u64) -> String {
+    let mut v = n as f64;
+    for unit in ["B", "K", "M", "G", "T"] {
+        if v < 1024.0 || unit == "T" {
+            return if v < 10.0 && unit != "B" { format!("{v:.1}{unit}") } else { format!("{v:.0}{unit}") };
+        }
+        v /= 1024.0;
+    }
+    unreachable!()
+}
+
+pub fn who_cmd(json: bool) -> Result<i32> {
+    let all = who::gather();
+    if json {
+        return print_json(&serde_json::json!({ "schema": WHO_SCHEMA, "at": paths::now_ms(), "accounts": all }))
+            .map(|_| 0);
+    }
+    let unknown = || "unknown".to_string();
+    for a in &all {
+        let gui = match a.gui {
+            Some(true) if a.console => "gui, on the console".to_string(),
+            Some(true) => "gui".to_string(),
+            Some(false) => "no gui".to_string(),
+            None => "gui unknown".to_string(),
+        };
+        let agents = if a.agents.is_empty() {
+            "none".to_string()
+        } else {
+            a.agents.iter().map(|(k, n)| format!("{k} {n}")).collect::<Vec<_>>().join(", ")
+        };
+        let t3 = match &a.t3 {
+            Some(t) => format!("pid {} port {}", t.pid, t.port.map_or_else(unknown, |p| p.to_string())),
+            None => "not running".into(),
+        };
+        println!("{} (uid {})  {gui}", a.user.name, a.user.uid);
+        println!("  agents {agents}; t3 {t3}");
+        println!(
+            "  jobs running {}; worktrees {}; {} processes, {} resident, {:.0}% cpu",
+            a.jobs_running.map_or_else(unknown, |n| n.to_string()),
+            a.worktrees.map_or_else(unknown, |n| n.to_string()),
+            a.processes,
+            bytes(a.rss_bytes),
+            a.cpu
+        );
+    }
+    Ok(0)
 }

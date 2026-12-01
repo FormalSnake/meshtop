@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use tiny_http::{Header, Method, Request, Response, Server};
 
 use crate::deliver::{running_driver, spawn_driver, view};
-use crate::manage::{HOSTS_SCHEMA, commit_path, export_views, local_host, scan};
+use crate::manage::{HOSTS_SCHEMA, WHO_SCHEMA, commit_path, export_views, local_host, scan};
 
 #[derive(Args)]
 pub struct ServeArgs {
@@ -373,6 +373,9 @@ fn route(ctx: &Ctx, method: &Method, path: &str, q: &dyn Fn(&str) -> Option<Stri
             json!({ "retired": id })
         }
         (Method::Get, ["api", "jobs"]) => json!({ "jobs": jobs::list() }),
+        (Method::Get, ["api", "who"]) => cached("who".into(), Duration::from_secs(5), || {
+            Ok(json!({ "schema": WHO_SCHEMA, "at": paths::now_ms(), "accounts": meshtop_core::who::gather() }))
+        })?,
         (Method::Get, ["api", "jobs", id, "logs"]) => json!({ "log": jobs::tail(id, num("lines", 200) as usize)? }),
         (Method::Post, ["api", "jobs", id, "cancel"]) => json!(jobs::cancel(id)?),
         (Method::Get, ["api", "deliveries"]) => {

@@ -222,6 +222,22 @@ const views = {
     ];
   },
 
+  async who() {
+    const { accounts } = await api("who");
+    const unknown = (v, f = String) => (v == null ? h("span", { class: "muted" }, "unknown") : f(v));
+    return table([["Account"], ["Session"], ["Agents"], ["T3", "opt"], ["Jobs", "opt"], ["Worktrees", "opt"], ["Memory", "num"], ["CPU", "num opt"]],
+      accounts.map((a) => h("tr", {},
+        h("td", { class: "mono" }, a.user.name, h("span", { class: "muted" }, ` ${a.user.uid}`)),
+        h("td", {}, a.gui == null ? unknown(null) : a.gui ? (a.console ? "GUI, on screen" : "GUI") : "none"),
+        h("td", {}, Object.entries(a.agents).map(([k, n]) => `${k} ${n}`).join(", ") || h("span", { class: "muted" }, "none")),
+        h("td", { class: "mono opt" }, a.t3 ? unknown(a.t3.port, (p) => "port " + p) : h("span", { class: "muted" }, "not running")),
+        h("td", { class: "num opt" }, unknown(a.jobs_running)),
+        h("td", { class: "num opt" }, unknown(a.worktrees)),
+        h("td", { class: "num" }, bytes(a.rss_bytes)),
+        h("td", { class: "num opt" }, Math.round(a.cpu) + "%"))),
+      "No accounts found.");
+  },
+
   async jobs() {
     const { jobs } = await api("jobs");
     return table([["Job"], ["State"], ["Owner", "opt"], ["Command", "opt"], ["Started", "opt"], [""]],

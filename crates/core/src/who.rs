@@ -1,0 +1,223 @@
+//! Who is on this machine: per account, its GUI session, coding agents, T3
+//! server, jobs, worktrees and what its processes use. What this account
+//! cannot read about another one is `None`, shown as unknown, never guessed.
+
+use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
+
+use serde::Serialize;
+
+use crate::collect::agents::AGENT_NAMES;
+use crate::jobs;
+use crate::procs::Row;
+use crate::users::{self, User};
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct T3 {
+    pub pid: u32,
+    pub port: Option<u16>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct AccountView {
+    pub user: User,
+    /// Has a GUI login session, in front or behind fast user switching.
+    pub gui: Option<bool>,
+    /// Owns the console (the screen) right now.
+    pub console: bool,
+    /// Agent processes by kind, e.g. `claude: 4`.
+    pub agents: BTreeMap<String, usize>,
+    pub t3: Option<T3>,
+    pub jobs_running: Option<usize>,
+    pub worktrees: Option<usize>,
+    pub processes: usize,
+    pub rss_bytes: u64,
+    /// Percent of one core, summed over the account's processes.
+    pub cpu: f32,
+}
+
+/// What `who` knows besides the process table.
+pub struct Facts {
+    /// uids with a GUI session, `None` when that cannot be told here.
+    pub gui: Option<HashSet<u32>>,
+    pub console: Option<u32>,
+    /// Running jobs per uid; `None` when other accounts' jobs are not
+    /// visible (no shared state dir).
+    pub jobs: Option<BTreeMap<u32, usize>>,
+    pub me: u32,
+    pub my_jobs: usize,
+}
+
+fn port_arg(args: &str) -> Option<u16> {
+    let mut it = args.split_whitespace();
+    while let Some(a) = it.next() {
+        if a == "--port" {
+            return it.next()?.parse().ok();
+        }
+        if let Some(p) = a.strip_prefix("--port=") {
+            return p.parse().ok();
+        }
+    }
+    None
+}
+
+fn is_t3_server(r: &Row) -> bool {
+    r.name == "t3" && r.args.split_whitespace().nth(1) == Some("serve")
+}
+
+/// One view per account from the process table and `facts`. Pure, for tests.
+pub fn build(accounts: &[User], procs: &[Row], facts: &Facts) -> Vec<AccountView> {
+    accounts
+        .iter()
+        .map(|u| {
+            let mine: Vec<&Row> = procs.iter().filter(|r| r.uid == u.uid && !r.zombie()).collect();
+            let mut agents = BTreeMap::new();
+            for r in &mine {
+                if AGENT_NAMES.contains(&r.name.as_str()) {
+                    *agents.entry(r.name.clone()).or_default() += 1;
+                }
+            }
+            let jobs_running = if u.uid == facts.me {
+                Some(facts.my_jobs)
+            } else {
+                facts.jobs.as_ref().map(|j| j.get(&u.uid).copied().unwrap_or(0))
+            };
+            AccountView {
+                user: u.clone(),
+                gui: facts.gui.as_ref().map(|g| g.contains(&u.uid)),
+                console: facts.console == Some(u.uid),
+                agents,
+                t3: mine.iter().find(|r| is_t3_server(r)).map(|r| T3 { pid: r.pid, port: port_arg(&r.args) }),
+                jobs_running,
+                worktrees: None,
+                processes: mine.len(),
+                rss_bytes: mine.iter().map(|r| r.rss_kb * 1024).sum(),
+                cpu: mine.iter().map(|r| r.cpu).sum(),
+            }
+        })
+        .collect()
+}
+
+/// uids with a GUI session. macOS runs a `loginwindow` as each logged-in
+/// user; Linux asks logind for x11 and wayland sessions.
+fn gui_sessions(procs: &[Row]) -> Option<HashSet<u32>> {
+    if cfg!(target_os = "macos") {
+        return Some(procs.iter().filter(|r| r.name == "loginwindow" && r.uid != 0).map(|r| r.uid).collect());
+    }
+    let out = std::process::Command::new("loginctl").args(["list-sessions", "--no-legend"]).output().ok()?;
+    let mut uids = HashSet::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let mut f = line.split_whitespace();
+        let (Some(id), Some(uid)) = (f.next(), f.next()) else { continue };
+        let t =
+            std::process::Command::new("loginctl").args(["show-session", id, "-p", "Type", "--value"]).output().ok()?;
+        if matches!(String::from_utf8_lossy(&t.stdout).trim(), "x11" | "wayland") {
+            uids.extend(uid.parse::<u32>().ok());
+        }
+    }
+    Some(uids)
+}
+
+fn console_owner() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    cfg!(target_os = "macos").then(|| std::fs::metadata("/dev/console").ok().map(|m| m.uid())).flatten()
+}
+
+/// Linked worktrees under a home's dev roots, counted from git's admin dirs
+/// without running git. `None` when the home cannot be read.
+fn worktree_count(home: &Path) -> Option<usize> {
+    std::fs::read_dir(home).ok()?;
+    let roots = [home.join("Developer"), home.join(".config")];
+    let n = crate::worktrees::repos(&roots, 3)
+        .iter()
+        .map(|r| std::fs::read_dir(r.join(".git/worktrees")).map(|d| d.count()).unwrap_or(0))
+        .sum();
+    Some(n)
+}
+
+/// Every person's account on this machine, plus any other uid in the login
+/// range that has processes.
+pub fn gather() -> Vec<AccountView> {
+    let procs = crate::procs::table();
+    let mut people: Vec<users::Account> = users::people();
+    let known: HashSet<u32> = people.iter().map(|a| a.user.uid).collect();
+    let mut extra: Vec<u32> =
+        procs.iter().map(|r| r.uid).filter(|u| *u >= 500 && *u < 60000 && !known.contains(u)).collect();
+    extra.sort();
+    extra.dedup();
+    for uid in extra {
+        if let Some(a) = users::by_uid(uid) {
+            people.push(a);
+        }
+    }
+    let all = jobs::list();
+    let running = |s: &&jobs::Status| !s.finished();
+    let me = users::uid();
+    let my_jobs = all.iter().filter(running).filter(|s| s.record.user.as_ref().is_none_or(|u| u.uid == me)).count();
+    let jobs = crate::paths::shared().map(|_| {
+        let mut m = BTreeMap::new();
+        for s in all.iter().filter(running) {
+            if let Some(u) = &s.record.user {
+                *m.entry(u.uid).or_default() += 1;
+            }
+        }
+        m
+    });
+    let facts = Facts { gui: gui_sessions(&procs), console: console_owner(), jobs, me, my_jobs };
+    let accounts: Vec<User> = people.iter().map(|a| a.user.clone()).collect();
+    let mut views = build(&accounts, &procs, &facts);
+    for (v, a) in views.iter_mut().zip(&people) {
+        v.worktrees = worktree_count(&a.home);
+        // The args name no port: the account's own runtime file may.
+        if let Some(t3) = v.t3.as_mut().filter(|t| t.port.is_none())
+            && let Some(s) = crate::t3::server(&a.home).filter(|s| s.pid == Some(t3.pid))
+        {
+            t3.port = s.port;
+        }
+    }
+    views
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(pid: u32, uid: u32, name: &str, args: &str, rss_kb: u64) -> Row {
+        Row {
+            pid,
+            ppid: 1,
+            pgid: pid,
+            uid,
+            name: name.into(),
+            comm: name.into(),
+            args: args.into(),
+            rss_kb,
+            cpu: 1.0,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn per_account_counts_and_unknowns() {
+        let ana = User { name: "ana".into(), uid: 501 };
+        let bob = User { name: "bob".into(), uid: 502 };
+        let procs = vec![
+            row(1, 501, "claude", "claude --model x", 100),
+            row(2, 501, "claude", "claude", 100),
+            row(3, 501, "t3", "/opt/bin/t3 serve --host 127.0.0.1 --port 3773 /Users/ana/Developer", 50),
+            row(4, 502, "codex", "codex", 10),
+            row(5, 502, "loginwindow", "loginwindow", 10),
+        ];
+        let facts = Facts { gui: Some([502].into()), console: Some(502), jobs: None, me: 501, my_jobs: 2 };
+        let v = build(&[ana, bob], &procs, &facts);
+        assert_eq!(v[0].agents.get("claude"), Some(&2));
+        assert_eq!(v[0].t3.as_ref().unwrap().port, Some(3773));
+        assert_eq!(v[0].jobs_running, Some(2));
+        assert_eq!(v[0].gui, Some(false));
+        assert_eq!(v[0].rss_bytes, 250 * 1024);
+        assert_eq!(v[1].jobs_running, None, "another account's jobs are unknown without a shared dir");
+        assert!(v[1].console);
+        assert_eq!(v[1].agents.get("codex"), Some(&1));
+        assert!(v[1].t3.is_none());
+    }
+}

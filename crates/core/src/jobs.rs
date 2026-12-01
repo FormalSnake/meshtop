@@ -799,7 +799,7 @@ mod tests {
             let first =
                 run(Spec { id: "a".into(), cmd: sh(&hold), locks: vec!["~/repo".into()], ..Default::default() });
             let deadline = Instant::now() + Duration::from_secs(20);
-            while status("a").unwrap().state != State::Running && Instant::now() < deadline {
+            while lock_holder("~/repo").is_none() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(10));
             }
             run(Spec { id: "b".into(), cmd: sh("touch ran"), locks: vec!["~/repo".into()], ..Default::default() })

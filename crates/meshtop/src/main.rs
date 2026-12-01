@@ -68,6 +68,12 @@ enum Cmd {
     Worktrees(manage::WorktreesCmd),
     /// The web UI over the same state the CLI uses.
     Serve(serve::ServeArgs),
+    /// Each account on this host: GUI session, agents, T3 server, jobs,
+    /// worktrees and what its processes use.
+    Who {
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -81,6 +87,7 @@ fn main() -> Result<()> {
         Some(Cmd::Worktrees(c)) => manage::worktrees_cmd(c)?,
         Some(Cmd::Deliver(c)) => deliver::deliver_cmd(c)?,
         Some(Cmd::Serve(a)) => serve::run(a)?,
+        Some(Cmd::Who { json }) => manage::who_cmd(json)?,
         other => {
             monitor(cli.config, other)?;
             0
