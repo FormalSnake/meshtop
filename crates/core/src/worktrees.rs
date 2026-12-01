@@ -375,6 +375,10 @@ fn verdict(w: &mut Worktree, cx: &Scan) -> Verdict {
         }
         _ => {}
     }
+    // git refuses to remove a working tree that holds submodules.
+    if w.path.join(".gitmodules").exists() {
+        w.reasons.push("has submodules, which git worktree remove refuses".into());
+    }
     if w.changed > 0 {
         w.reasons.push(format!("{} changed files", w.changed));
     }
