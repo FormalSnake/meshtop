@@ -105,6 +105,8 @@ meshtop                  # the TUI
 meshtop hosts            # config path, and how each host is reached
 meshtop snapshot         # one reading of this machine, pretty JSON
 meshtop agent -i 1       # JSON lines on stdout, what the TUI runs over ssh
+meshtop who              # each account on this machine and what it runs
+meshtop reap             # what agent sessions left behind; --apply to close it
 ```
 
 | Key | |
@@ -200,6 +202,210 @@ proxy's host instead:
 ```
 meshtop serve --allow-host mac.tailnet.ts.net
 tailscale serve --bg --https=8314 http://127.0.0.1:7314
+```
+
+## A shared dev server
+
+One Mac (or Linux box) with an account per person, each running its own
+coding agents, T3 server and desktop session. meshtop records the account
+(name and uid) on every job, hold, resource lock, worktree marker and live
+agent, so `job list`, `hosts status` and the web UI say whose a thing is.
+State written before accounts were recorded still loads, without one.
+
+### Shared state
+
+By default every account keeps its own state, and two people's agents never
+see each other's jobs or locks. To share the machine-wide part, an admin
+creates the shared dir once, owned by a group every person is in:
+
+```
+sudo mkdir -p "/Library/Application Support/meshtop"     # /var/lib/meshtop on Linux
+sudo chgrp staff "/Library/Application Support/meshtop"  # a group of all users
+sudo chmod 2775 "/Library/Application Support/meshtop"
+```
+
+meshtop uses it as soon as it exists. `MESHTOP_SHARED=/some/dir` picks
+another one, and `MESHTOP_SHARED=` (set, empty) turns sharing off. Inside it,
+dirs are made group writable and setgid, files group writable:
+
+| In the shared dir | Stays per account |
+|---|---|
+| resource locks (`job start --lock`): one account's lock stops the other's job | `serve-token` and every other secret |
+| holds (`hosts hold`) | job logs, `job.json`, notifications |
+| the host probe cache, so the machine probes once for everyone | skills, memory views, deliveries |
+| the job index: each job published as `jobs/<uid>.<id>.json` with a lock beside it | leases, the reaper's own state |
+
+Every account lists every job, with its owner and state; a running job is
+told apart from a lost one by the lock beside its index entry, which the
+supervisor holds. A job's log stays in its account's state dir, readable by
+others only if that account's permissions allow it. `job cancel` on another
+account's job is refused unless run as root.
+
+### `meshtop who`
+
+```
+$ meshtop who
+ana (uid 501)  gui, on the console
+  agents claude 5, opencode 1; t3 pid 16556 port 3773
+  jobs running 2; worktrees 122; 1271 processes, 24G resident, 592% cpu
+bob (uid 502)  gui
+  agents codex 2; t3 not running
+  jobs running unknown; worktrees unknown; 310 processes, 3.1G resident, 4% cpu
+```
+
+Per account: a GUI login session (a `loginwindow` running as that user on
+macOS, an x11 or wayland session in logind on Linux) and whether it has the
+screen, agent processes by kind, the T3 server and its port (from its command
+line, else its runtime file), running jobs, linked worktrees under
+`~/Developer` and `~/.config` (counted from git's admin dirs, no sizes), and
+the resident memory and CPU of the account's processes. Process figures come
+from the setuid `ps`, so they cover every account. What one account cannot
+read about another (its jobs without a shared dir, its home) says unknown.
+`who --json` and `/api/who` (the Who tab of the web UI) give the same data.
+
+### `meshtop reap`
+
+Agents leave things running: dev servers their shell backgrounded, MCP
+servers whose client died, headless browsers, fixture apps, booted
+simulators, finished worktrees. `meshtop reap` lists them, one line each
+with its owner and the reason; nothing is touched without `--apply`.
+
+```
+$ meshtop reap
+would terminate: orphan pid 5940 node /usr/local/bin/yarn dev | ana: claude pid 25837 gone, t3 thread "improve site usability" settled 27h ago | started by claude pid 25837; orphaned since 27h ago with 8 descendants
+report: orphan pid 79502 tail -n +1 -f ~/Developer/FormalShell-wt/s2h-v/artifacts/h/progress.txt | ana: claude pid 30329 gone | started by claude pid 30329; first seen orphaned now, grace 30m
+would remove: worktree ~/Developer/lynk-wt/live-pages live-pages | ana: unowned | clean, integrated, idle, no live owner
+report: worktree ~/.t3/worktrees/FormalShell/t3-6795c838 t3/gpu | ana: t3 thread "auto stays on the cpu" settled | owner finished but kept: 1 changed files
+would quit: lease window-20261201-150542 window 72155 | ana: claude pid 68503 | ttl passed 2s ago
+report (shutdown needs --include-unleased): leftover sim 6118F44F-... iPhone 18 Pro | ana: unknown | booted 3d ago, no Simulator.app and no process names it
+would forget: job e1504g-untangle bash -c ... | ana: ana@macbook | lost 19d ago, its outcome will never be known
+59 findings, 24 to act on, 35 report only (dry run, nothing touched; --apply acts)
+```
+
+| Class | Found by | `--apply` does |
+|---|---|---|
+| orphan | a process reparented to launchd (or init) whose process group leader is gone and that carries an agent's mark: `CLAUDE_PID`/`T3CODE_THREAD_ID`/`CLAUDECODE` in its environment, an MCP server command line (`npm exec`, `npx`, `bunx`, `uvx`, `node`... with `mcp`), a headless Chromium on a temp profile or a Playwright driver, or a working directory in an agent dir (`~/.t3/scratch`, `~/.t3/worktrees`, `~/.claude/worktrees`, `/tmp/claude-<uid>`) | TERM to it and its descendants, KILL to what is left after 10s |
+| worktree | `worktrees list` rules: clean, integrated, idle `--min-idle-hours` (24), no process inside, owner gone; a T3 thread settled or archived past the grace period stops counting as an owner | `git worktree remove` after a fresh re-check, never forced, branch kept |
+| lease | a lease whose ttl passed, or whose owner (T3 thread, else pid) has been gone for the grace period | quit the app or close the window, close the tab, shut down the simulator, TERM then KILL the process |
+| leftover | an app an orphaned agent process started directly, a window app launched during a run of a T3 thread that is now over, a booted simulator with no Simulator.app and no process naming it | nothing, unless `--include-unleased`: quit, or `simctl shutdown` |
+| job | this account's lost jobs older than `--job-ttl` (7d) | delete the job's dir |
+
+`--grace` (30m) is how long an owner must be gone. It counts from the T3
+thread's settle or archive time when there is a thread, else from the first
+time `reap` saw the process orphaned (kept in `$STATE/reap/seen.json`), so on
+a fresh machine an orphan with no thread is acted on by the second run past
+the grace period. `--only orphans,worktrees,...` limits the classes, `--match
+TEXT` limits the findings to a pid, lease id or path, `--root DIR` scans other
+dirs for worktrees, `--force` force quits apps that refuse to quit, `--json`
+prints `meshtop.reap/1`.
+
+The leftover class is a heuristic. An app opened during an agent run may
+have been opened by the person watching it, and a simulator can have a
+client meshtop does not recognise (a streaming tool, a test runner between
+runs). That is why it reports by default.
+
+**What reap never touches**, on any run:
+
+- anything of another account, unless it runs as root (below);
+- a process whose agent is alive: its `CLAUDE_PID` runs (and started before
+  the process, so a reused pid does not count), or its T3 thread is live:
+  working, waiting on a person, or done but not settled;
+- a process whose owner cannot be read (its thread is not in this account's
+  T3 state, or the state is unreadable): reported, kept;
+- a process with no agent mark, however old;
+- a launchd job or systemd user unit, a process group or session leader
+  (daemons, `tmux new -d`, `setsid`), a process on a terminal that has a live
+  shell, and the supervisor and command of a running `meshtop job`;
+- `reap` itself and its ancestors;
+- a worktree with changes, untracked files, ignored files that are not build
+  output, commits not in its base, a process inside, or a live owner: it is
+  only ever reported;
+- a pid that was reused between the scan and the action: every pid is checked
+  against its start time again right before the signal.
+
+A dry run writes only observations: the first-seen times and when a lease's
+owner was first seen gone.
+
+**For every account**, run it as root. Root runs one reaper per person's
+account (uid in the login range, a login shell), as that account (`launchctl
+asuser <uid> sudo -u <name> -H meshtop reap --json ...`, `sudo -u` on Linux),
+so each run reads that account's processes, T3 state, leases and worktrees
+and acts with its rights, inside its GUI session where windows and tabs live.
+`--user NAME` limits it to one account. A recommended LaunchDaemon, every 15
+minutes, leftovers left to people:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>dev.meshtop.reap</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/fspec/current/bin/meshtop</string>
+    <string>reap</string>
+    <string>--apply</string>
+  </array>
+  <key>StartInterval</key><integer>900</integer>
+  <key>RunAtLoad</key><false/>
+  <key>LowPriorityIO</key><true/>
+  <key>Nice</key><integer>10</integer>
+  <key>StandardOutPath</key><string>/var/log/meshtop-reap.log</string>
+  <key>StandardErrorPath</key><string>/var/log/meshtop-reap.log</string>
+</dict>
+</plist>
+```
+
+Run it without `--apply` for a few days first and read the log. Closing a tab
+or a window by title sends Apple events: the first one asks for an
+Automation or Accessibility permission on the screen, and a prompt nobody
+answers fails after 20 seconds; grant it once from the person's session.
+
+### Leases
+
+Ancestry cannot tie a window, a browser tab or a simulator to the agent that
+opened it, since `open` hands them to launchd. A lease does:
+
+```
+meshtop lease run --kind window -- open -a TextEdit          # leases the app the command started
+meshtop lease run --kind tab --app Helium -- open -a Helium https://localhost:5173
+meshtop lease run --kind sim -- xcrun simctl boot <udid>      # only a boot it saw happen
+meshtop lease run --kind process --ttl 2h -- bun run dev      # starts it detached, log beside the lease
+meshtop lease add --kind window --ref '<pid>:<window title>' --ttl 1h
+meshtop lease list
+meshtop lease release <id>
+```
+
+The owner defaults to the nearest agent process above the caller (`claude`,
+`codex`, ...) and the T3 thread in `$T3CODE_THREAD_ID`; `--owner` takes a
+thread id or a pid. With a thread, the thread decides: T3 runs a new agent
+process per turn, so the lease holds while the thread is live and goes once it
+is settled or archived for the grace period. With only a pid, it goes once
+that process has been gone for the grace period. `--ttl` closes it then
+regardless. `lease run` takes only what the command opened: an app that was
+already running, a tab that already existed, a simulator already booted are
+not leased, and a simulator lease made with `lease add` is only shut down
+with `--booted`. A window is closed politely: the app is asked to quit (it
+may refuse over unsaved work; `reap --force` force quits), a `<pid>:<title>`
+lease presses that window's close button. Tabs are matched by id or URL in
+any Chromium-family browser's AppleScript dictionary.
+
+For agent instructions:
+
+```markdown
+## Things you open outside your shell
+
+When you open a GUI app, a browser tab or a simulator, or start a server that
+should outlive your shell, wrap it in `meshtop lease run` so it is closed
+after your thread is settled:
+
+- `meshtop lease run --kind window -- open -a <App>`
+- `meshtop lease run --kind tab -- open -a Helium <url>`
+- `meshtop lease run --kind sim -- xcrun simctl boot <udid>`
+- `meshtop lease run --kind process -- <command>` (detached; prints the pid and log)
+
+Add `--ttl 2h` when it should go sooner. `meshtop lease list` shows yours;
+`meshtop lease release <id>` keeps something open for good.
 ```
 
 ## Config
