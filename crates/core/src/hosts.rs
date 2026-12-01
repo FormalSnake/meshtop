@@ -71,17 +71,23 @@ pub struct Hold {
     pub user: Option<crate::users::User>,
 }
 
-/// This account's holds: `holds/<uid>.json`, shared or in its own state.
+/// This account's holds: `holds/<uid>.json` in the shared dir, else
+/// `holds.json` in its own state.
 fn holds_path() -> PathBuf {
-    paths::machine("holds").join(format!("{}.json", crate::users::uid()))
+    match paths::shared() {
+        Some(s) => s.join("holds").join(format!("{}.json", crate::users::uid())),
+        None => paths::state().join("holds.json"),
+    }
 }
 
-/// Every account's current holds. A file counts only for the account that
-/// owns it, and names the account by that owner, never by its content.
+/// Every account's current holds. In the shared dir a file counts only for
+/// the account that owns it, and names the account by that owner, never by
+/// its content.
 pub fn holds() -> Vec<Hold> {
     use std::os::unix::fs::MetadataExt;
     let now = paths::now_ms();
-    std::fs::read_dir(paths::machine("holds"))
+    let Some(shared) = paths::shared() else { return own_holds() };
+    std::fs::read_dir(shared.join("holds"))
         .into_iter()
         .flatten()
         .flatten()
@@ -1227,6 +1233,18 @@ mod tests {
             let back = record("e1504g", ready("b")).unwrap();
             assert!(back.boot_changed.is_some());
             assert_eq!(back.last_ready.unwrap().boot_id.as_deref(), Some("b"));
+        })
+    }
+
+    #[test]
+    fn per_account_holds_stay_in_holds_json() {
+        with_state(|| {
+            let old = serde_json::json!([{ "host": "g815", "reason": "game", "until": null, "created": 1 }]);
+            paths::write_json(&paths::state().join("holds.json"), &old).unwrap();
+            assert_eq!(holds().len(), 1, "a hold written before accounts is still read");
+            hold("e1504g", "test", None).unwrap();
+            let all: Vec<Hold> = paths::read_json(&paths::state().join("holds.json")).unwrap();
+            assert_eq!(all.len(), 2);
         })
     }
 }
