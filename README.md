@@ -383,10 +383,16 @@ minutes, leftovers left to people:
 </plist>
 ```
 
-Run it without `--apply` for a few days first and read the log. Closing a tab
-or a window by title sends Apple events: the first one asks for an
-Automation or Accessibility permission on the screen, and a prompt nobody
-answers fails after 20 seconds; grant it once from the person's session.
+Run it without `--apply` for a few days first and read the log.
+
+Closing a tab or a window by title sends Apple events, and macOS refuses those
+from a root job without asking anyone (`tccd`: "unable to create attribution
+chain"): the daemon stops processes and removes worktrees for everyone, and
+reports each tab lease as failed. To close tabs, each person also runs
+`meshtop reap --apply` as a LaunchAgent in their own session. Its first Apple
+event asks for the Automation permission on that person's screen; a prompt
+nobody answers fails after 20 seconds and the lease is kept. macOS asks again
+after a meshtop update, since the grant is tied to the binary's path.
 
 ### Leases
 

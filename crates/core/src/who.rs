@@ -118,9 +118,34 @@ fn gui_sessions(procs: &[Row]) -> Option<HashSet<u32>> {
     Some(uids)
 }
 
+/// The account whose session is on the display. `/dev/console` goes to whoever logged in last,
+/// a Screen Sharing session in the background included, so the window server's session list
+/// decides.
 fn console_owner() -> Option<u32> {
-    use std::os::unix::fs::MetadataExt;
-    cfg!(target_os = "macos").then(|| std::fs::metadata("/dev/console").ok().map(|m| m.uid())).flatten()
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("scutil").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().ok()?;
+    child.stdin.take()?.write_all(b"show State:/Users/ConsoleUser\n").ok()?;
+    let out = child.wait_with_output().ok()?;
+    console_uid(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Each session is one block of `key : value` lines; the keys come in alphabetical order, so a
+/// block's `OnConsole` line precedes its user id.
+fn console_uid(text: &str) -> Option<u32> {
+    let mut on_console = false;
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once(" : ") else { continue };
+        match key.trim() {
+            "kCGSSessionOnConsoleKey" => on_console = value.trim() == "TRUE",
+            "kCGSSessionUserIDKey" if on_console => return value.trim().parse().ok(),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Linked worktrees under a home's dev roots, counted from git's admin dirs
@@ -219,5 +244,14 @@ mod tests {
         assert!(v[1].console);
         assert_eq!(v[1].agents.get("codex"), Some(&1));
         assert!(v[1].t3.is_none());
+    }
+
+    #[test]
+    fn the_console_session_is_the_one_on_the_display() {
+        let text = "<dictionary> {\n  Name : ana\n  SessionInfo : <array> {\n    0 : <dictionary> {\n      \
+                    kCGSSessionOnConsoleKey : FALSE\n      kCGSSessionUserIDKey : 507\n    }\n    1 : <dictionary> {\n      \
+                    kCGSSessionOnConsoleKey : TRUE\n      kCGSSessionUserIDKey : 502\n    }\n  }\n  UID : 507\n}\n";
+        assert_eq!(console_uid(text), Some(502));
+        assert_eq!(console_uid("<dictionary> {\n  Name : loginwindow\n}\n"), None);
     }
 }
