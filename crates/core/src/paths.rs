@@ -29,10 +29,7 @@ pub fn state() -> PathBuf {
     if let Some(dir) = std::env::var_os("MESHTOP_STATE") {
         return PathBuf::from(dir);
     }
-    std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home().join(".local/state"))
-        .join("meshtop")
+    std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".local/state")).join("meshtop")
 }
 
 /// Writes through a temp file and rename, so a reader never sees half a file

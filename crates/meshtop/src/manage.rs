@@ -99,7 +99,9 @@ pub enum HostsCmd {
         #[arg(long)]
         hours: Option<f64>,
     },
-    Release { host: String },
+    Release {
+        host: String,
+    },
 }
 
 pub const HOSTS_SCHEMA: &str = "meshtop.hosts/1";
@@ -132,18 +134,15 @@ pub fn hosts_cmd(cmd: HostsCmd) -> Result<i32> {
     let reg = Registry::open(None)?;
     let file = hosts::load(&reg)?;
     let known = |h: &str| -> Result<()> {
-        if file.hosts.contains_key(h) {
-            Ok(())
-        } else {
-            bail!("{h} is not in {}", reg.hosts_file().display())
-        }
+        if file.hosts.contains_key(h) { Ok(()) } else { bail!("{h} is not in {}", reg.hosts_file().display()) }
     };
     match cmd {
         HostsCmd::Status { hosts: only, max_age, cached, timeout, json } => {
             for h in &only {
                 known(h)?;
             }
-            let st = hosts::status_all(&file, &only, Duration::from_secs(max_age), Duration::from_secs(timeout), cached);
+            let st =
+                hosts::status_all(&file, &only, Duration::from_secs(max_age), Duration::from_secs(timeout), cached);
             if json {
                 print_json(&serde_json::json!({ "schema": HOSTS_SCHEMA, "at": paths::now_ms(), "hosts": st }))?;
             } else {
@@ -175,7 +174,12 @@ pub fn hosts_cmd(cmd: HostsCmd) -> Result<i32> {
                 Some(c) => hosts::run_check(s, c, Duration::from_secs(30)),
                 None => Ok(()),
             };
-            let w = hosts::Waiter { observe: &observe_and_keep, wake: &wake, check: &check, cancel: hosts::cancel_on_signal() };
+            let w = hosts::Waiter {
+                observe: &observe_and_keep,
+                wake: &wake,
+                check: &check,
+                cancel: hosts::cancel_on_signal(),
+            };
             let r = hosts::wait(&w, &want, Duration::from_secs(timeout), Duration::from_secs(interval.max(1)));
             if json {
                 print_json(&serde_json::json!({ "schema": HOSTS_SCHEMA, "host": host, "want": want, "result": r }))?;
@@ -216,7 +220,10 @@ pub fn hosts_cmd(cmd: HostsCmd) -> Result<i32> {
             Ok(0)
         }
         HostsCmd::Release { host } => {
-            println!("{}", if hosts::release(&host)? { format!("released {host}") } else { format!("{host} had no hold") });
+            println!(
+                "{}",
+                if hosts::release(&host)? { format!("released {host}") } else { format!("{host} had no hold") }
+            );
             Ok(0)
         }
     }
@@ -321,12 +328,20 @@ pub fn skills_cmd(cmd: SkillsCmd) -> Result<i32> {
             for t in out {
                 println!("{} ({}, {:?})", t.target, t.dir.display(), t.mode);
                 for e in t.entries {
-                    let quiet = matches!(e.state, skills::EntryState::Current | skills::EntryState::Foreign | skills::EntryState::Excluded);
+                    let quiet = matches!(
+                        e.state,
+                        skills::EntryState::Current | skills::EntryState::Foreign | skills::EntryState::Excluded
+                    );
                     if quiet && !all {
                         continue;
                     }
                     issues += usize::from(!quiet);
-                    println!("  {:<32} {:?}{}", e.name, e.state, e.detail.map(|d| format!(": {d}")).unwrap_or_default());
+                    println!(
+                        "  {:<32} {:?}{}",
+                        e.name,
+                        e.state,
+                        e.detail.map(|d| format!(": {d}")).unwrap_or_default()
+                    );
                 }
             }
             return Ok(i32::from(issues > 0));
@@ -353,9 +368,21 @@ pub fn skills_cmd(cmd: SkillsCmd) -> Result<i32> {
             let mut found = 0;
             for t in &reg.manifest.targets {
                 for e in skills::target_status(&reg, t)?.entries {
-                    if matches!(e.state, skills::EntryState::Backup | skills::EntryState::Duplicate | skills::EntryState::Conflict | skills::EntryState::Edited) {
+                    if matches!(
+                        e.state,
+                        skills::EntryState::Backup
+                            | skills::EntryState::Duplicate
+                            | skills::EntryState::Conflict
+                            | skills::EntryState::Edited
+                    ) {
                         found += 1;
-                        println!("{:<8} {:<32} {:?}{}", t.name, e.name, e.state, e.detail.map(|d| format!(": {d}")).unwrap_or_default());
+                        println!(
+                            "{:<8} {:<32} {:?}{}",
+                            t.name,
+                            e.name,
+                            e.state,
+                            e.detail.map(|d| format!(": {d}")).unwrap_or_default()
+                        );
                     }
                 }
             }
@@ -375,7 +402,12 @@ pub fn skills_cmd(cmd: SkillsCmd) -> Result<i32> {
         SkillsCmd::Rollback { generation } => print_generation(&skills::rollback(&reg, generation.as_deref())?, false),
         SkillsCmd::Generations => {
             for g in skills::generations() {
-                println!("{}  {} changes  registry {}", g.id, g.changes.len(), g.revision.unwrap_or_else(|| "?".into()));
+                println!(
+                    "{}  {} changes  registry {}",
+                    g.id,
+                    g.changes.len(),
+                    g.revision.unwrap_or_else(|| "?".into())
+                );
             }
         }
         SkillsCmd::Edit { name } => {
@@ -404,7 +436,9 @@ pub enum MemoryCmd {
         #[arg(long)]
         json: bool,
     },
-    Show { id: String },
+    Show {
+        id: String,
+    },
     /// Active entries containing every term.
     Search {
         #[arg(required = true)]
@@ -415,7 +449,9 @@ pub enum MemoryCmd {
     /// Record a confirmed, reusable fact. Not for guesses or task state.
     Add(AddArgs),
     /// Mark an entry as checked today.
-    Verify { id: String },
+    Verify {
+        id: String,
+    },
     /// Retire an entry that is no longer true.
     Forget {
         id: String,
@@ -463,11 +499,9 @@ pub struct AddArgs {
 
 pub(crate) fn local_host(reg: &Registry) -> String {
     let file = hosts::load(reg).unwrap_or_default();
-    file.hosts
-        .iter()
-        .find(|(n, d)| hosts::is_local(n, d))
-        .map(|(n, _)| n.clone())
-        .unwrap_or_else(|| sysinfo::System::host_name().unwrap_or_default().split('.').next().unwrap_or("").to_ascii_lowercase())
+    file.hosts.iter().find(|(n, d)| hosts::is_local(n, d)).map(|(n, _)| n.clone()).unwrap_or_else(|| {
+        sysinfo::System::host_name().unwrap_or_default().split('.').next().unwrap_or("").to_ascii_lowercase()
+    })
 }
 
 /// Commits one registry path, leaving everything else in that tree alone.
@@ -689,7 +723,19 @@ pub(crate) fn remote_call(host: &str, args: &[String], stdin: Option<String>, li
         }
     }
     let mut child = Command::new("ssh")
-        .args(["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3", "-o", "LogLevel=ERROR"])
+        .args([
+            "-T",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=8",
+            "-o",
+            "ServerAliveInterval=5",
+            "-o",
+            "ServerAliveCountMax=3",
+            "-o",
+            "LogLevel=ERROR",
+        ])
         .arg(&dest)
         .arg(format!("{command} {}", args.join(" ")))
         .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
@@ -740,7 +786,10 @@ fn run_remote(host: &str, args: &[String], stdin: Option<String>, limit: Duratio
             Ok(jobs::EXIT_AUTH)
         }
         None => {
-            eprintln!("could not reach {host} ({}); the job's state is unknown. Ask again with the same command.", r.stderr.trim());
+            eprintln!(
+                "could not reach {host} ({}); the job's state is unknown. Ask again with the same command.",
+                r.stderr.trim()
+            );
             Ok(jobs::EXIT_TRANSPORT)
         }
         Some(code) => {
@@ -763,18 +812,36 @@ fn state_code(s: &jobs::Status) -> i32 {
 fn print_status(s: &jobs::Status) {
     let code = s.outcome.as_ref().and_then(|o| o.code).map(|c| format!(" exit {c}")).unwrap_or_default();
     let account = s.record.user.as_ref().map(|u| format!(", account {u}")).unwrap_or_default();
-    println!("{} {:?}{code} on {} (owner {}{account}, {} ago)", s.id, s.state, s.record.host, s.record.spec.owner, ago(s.record.created));
+    println!(
+        "{} {:?}{code} on {} (owner {}{account}, {} ago)",
+        s.id,
+        s.state,
+        s.record.host,
+        s.record.spec.owner,
+        ago(s.record.created)
+    );
     println!("  {}", s.record.spec.cmd.join(" "));
     if let Some(q) = s.quiet_ms
-        && q > 60_000 {
-            println!("  no output for {}; still running while its lock is held", span(q));
-        }
+        && q > 60_000
+    {
+        println!("  no output for {}; still running while its lock is held", span(q));
+    }
     if let Some(d) = &s.detail {
         println!("  {d}");
     }
     if let Some(d) = &s.delivery {
-        let st = if d.acked.is_some() { "acked" } else if d.delivered.is_some() { "delivered" } else { "undelivered" };
-        println!("  notify {st} after {} attempts{}", d.attempts, d.last_error.as_ref().map(|e| format!(": {e}")).unwrap_or_default());
+        let st = if d.acked.is_some() {
+            "acked"
+        } else if d.delivered.is_some() {
+            "delivered"
+        } else {
+            "undelivered"
+        };
+        println!(
+            "  notify {st} after {} attempts{}",
+            d.attempts,
+            d.last_error.as_ref().map(|e| format!(": {e}")).unwrap_or_default()
+        );
     }
 }
 
@@ -791,7 +858,15 @@ pub fn job_cmd(cmd: JobCmd) -> Result<i32> {
                 std::io::stdin().read_to_string(&mut text)?;
                 serde_json::from_str(&text).context("parsing job spec")?
             } else {
-                jobs::Spec { id: id.unwrap_or_default(), cmd, cwd, owner: owner.unwrap_or_default(), locks, notify, ..Default::default() }
+                jobs::Spec {
+                    id: id.unwrap_or_default(),
+                    cmd,
+                    cwd,
+                    owner: owner.unwrap_or_default(),
+                    locks,
+                    notify,
+                    ..Default::default()
+                }
             };
             if let Some(h) = host {
                 let mut spec = spec;
@@ -805,7 +880,11 @@ pub fn job_cmd(cmd: JobCmd) -> Result<i32> {
                 return run_remote(&h, &args, Some(serde_json::to_string(&spec)?), Duration::from_secs(30));
             }
             let s = jobs::start(spec, &std::env::current_exe()?)?;
-            if json { print_json(&s)? } else { print_status(&s) }
+            if json {
+                print_json(&s)?
+            } else {
+                print_status(&s)
+            }
             Ok(if s.finished() { state_code(&s) } else { 0 })
         }
         JobCmd::Status { id, host, json } => {
@@ -815,7 +894,11 @@ pub fn job_cmd(cmd: JobCmd) -> Result<i32> {
                 return run_remote(&h, &a, None, Duration::from_secs(20));
             }
             let s = jobs::status(&id)?;
-            if json { print_json(&s)? } else { print_status(&s) }
+            if json {
+                print_json(&s)?
+            } else {
+                print_status(&s)
+            }
             Ok(state_code(&s))
         }
         JobCmd::Wait { id, timeout, host, json } => {
@@ -825,12 +908,21 @@ pub fn job_cmd(cmd: JobCmd) -> Result<i32> {
                 return run_remote(&h, &a, None, Duration::from_secs(timeout + 30));
             }
             let s = jobs::wait(&id, Duration::from_secs(timeout))?;
-            if json { print_json(&s)? } else { print_status(&s) }
+            if json {
+                print_json(&s)?
+            } else {
+                print_status(&s)
+            }
             Ok(state_code(&s))
         }
         JobCmd::Logs { id, lines, host } => {
             if let Some(h) = host {
-                return run_remote(&h, &["job".into(), "logs".into(), id, "-n".into(), lines.to_string()], None, Duration::from_secs(20));
+                return run_remote(
+                    &h,
+                    &["job".into(), "logs".into(), id, "-n".into(), lines.to_string()],
+                    None,
+                    Duration::from_secs(20),
+                );
             }
             println!("{}", jobs::tail(&id, lines)?);
             Ok(0)
@@ -846,7 +938,13 @@ pub fn job_cmd(cmd: JobCmd) -> Result<i32> {
                 print_json(&all)?;
             } else {
                 for s in all.iter().take(30) {
-                    println!("{:<40} {:<10} {:>4}  {}", s.id, format!("{:?}", s.state).to_lowercase(), ago(s.record.created), s.record.spec.cmd.join(" "));
+                    println!(
+                        "{:<40} {:<10} {:>4}  {}",
+                        s.id,
+                        format!("{:?}", s.state).to_lowercase(),
+                        ago(s.record.created),
+                        s.record.spec.cmd.join(" ")
+                    );
                 }
             }
             Ok(0)
@@ -993,7 +1091,9 @@ pub(crate) fn scan(repo: &Option<String>, min_idle_hours: u64) -> (worktrees::Sc
 
 fn owner_label(w: &worktrees::Worktree) -> String {
     match &w.owner {
-        Some(worktrees::Owner::T3 { title, archived, .. }) => format!("t3 \"{title}\"{}", if *archived { " (archived)" } else { "" }),
+        Some(worktrees::Owner::T3 { title, archived, .. }) => {
+            format!("t3 \"{title}\"{}", if *archived { " (archived)" } else { "" })
+        }
         Some(worktrees::Owner::Meshtop(m)) => format!("{} ({})", m.owner, m.task.as_deref().unwrap_or(&m.reason)),
         None => "unknown".into(),
     }
@@ -1001,11 +1101,14 @@ fn owner_label(w: &worktrees::Worktree) -> String {
 
 pub fn worktrees_cmd(cmd: WorktreesCmd) -> Result<i32> {
     let home = paths::home();
-    let short = |p: &std::path::Path| p.strip_prefix(&home).map(|r| format!("~/{}", r.display())).unwrap_or_else(|_| p.display().to_string());
+    let short = |p: &std::path::Path| {
+        p.strip_prefix(&home).map(|r| format!("~/{}", r.display())).unwrap_or_else(|_| p.display().to_string())
+    };
     match cmd {
         WorktreesCmd::List { repo, all, min_idle_hours, host, json } => {
             if let Some(h) = host {
-                let mut a = vec!["worktrees".into(), "list".into(), "--min-idle-hours".into(), min_idle_hours.to_string()];
+                let mut a =
+                    vec!["worktrees".into(), "list".into(), "--min-idle-hours".into(), min_idle_hours.to_string()];
                 if let Some(r) = repo {
                     a.extend(["--repo".into(), r]);
                 }
@@ -1029,7 +1132,13 @@ pub fn worktrees_cmd(cmd: WorktreesCmd) -> Result<i32> {
                     worktrees::Verdict::Keep => format!("keep: {}", w.reasons.join("; ")),
                 };
                 let age = if w.last_activity > 0 { ago(w.last_activity) } else { "-".into() };
-                println!("  {:<48} {:<28} {:>4}  {:<20} {v}", short(&w.path), w.branch.as_deref().unwrap_or("(detached)"), age, owner_label(w));
+                println!(
+                    "  {:<48} {:<28} {:>4}  {:<20} {v}",
+                    short(&w.path),
+                    w.branch.as_deref().unwrap_or("(detached)"),
+                    age,
+                    owner_label(w)
+                );
             }
             let count = |v: worktrees::Verdict| list.iter().filter(|w| w.verdict == v).count();
             println!(
@@ -1043,7 +1152,8 @@ pub fn worktrees_cmd(cmd: WorktreesCmd) -> Result<i32> {
         }
         WorktreesCmd::Clean { repo, min_idle_hours, dry_run, host } => {
             if let Some(h) = host {
-                let mut a = vec!["worktrees".into(), "clean".into(), "--min-idle-hours".into(), min_idle_hours.to_string()];
+                let mut a =
+                    vec!["worktrees".into(), "clean".into(), "--min-idle-hours".into(), min_idle_hours.to_string()];
                 if let Some(r) = repo {
                     a.extend(["--repo".into(), r]);
                 }
@@ -1083,7 +1193,10 @@ pub fn worktrees_cmd(cmd: WorktreesCmd) -> Result<i32> {
         WorktreesCmd::Done { path, min_idle_hours } => {
             let path = path.canonicalize()?;
             let (cx, list) = scan(&None, min_idle_hours);
-            let w = list.iter().find(|w| w.path == path).with_context(|| format!("{} is not a linked worktree", path.display()))?;
+            let w = list
+                .iter()
+                .find(|w| w.path == path)
+                .with_context(|| format!("{} is not a linked worktree", path.display()))?;
             worktrees::remove(w, &cx, true)?;
             println!("removed {}; branch {} kept", short(&path), w.branch.as_deref().unwrap_or("-"));
             Ok(0)

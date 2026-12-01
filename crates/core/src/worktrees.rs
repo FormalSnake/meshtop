@@ -17,9 +17,34 @@ use crate::paths;
 /// Ignored paths that a build or install regenerates. Any other ignored
 /// file (`.env`, a local config, a database) keeps the worktree.
 const REGENERABLE: &[&str] = &[
-    "target", "node_modules", ".direnv", "dist", "build", "out", ".next", ".turbo", ".expo", ".cache", "result",
-    "DerivedData", ".build", ".swiftpm", "Pods", ".gradle", "coverage", ".svelte-kit", ".astro", "__pycache__",
-    ".venv", ".pytest_cache", ".DS_Store", ".wrangler", "zig-cache", ".zig-cache", "zig-out", ".parcel-cache",
+    "target",
+    "node_modules",
+    ".direnv",
+    "dist",
+    "build",
+    "out",
+    ".next",
+    ".turbo",
+    ".expo",
+    ".cache",
+    "result",
+    "DerivedData",
+    ".build",
+    ".swiftpm",
+    "Pods",
+    ".gradle",
+    "coverage",
+    ".svelte-kit",
+    ".astro",
+    "__pycache__",
+    ".venv",
+    ".pytest_cache",
+    ".DS_Store",
+    ".wrangler",
+    "zig-cache",
+    ".zig-cache",
+    "zig-out",
+    ".parcel-cache",
 ];
 
 /// Written by `meshtop worktree add` next to git's own admin files.
@@ -192,7 +217,11 @@ pub fn t3_bindings() -> BTreeMap<PathBuf, Owner> {
 fn cwds() -> Vec<(PathBuf, String)> {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
     let mut sys = System::new();
-    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().with_cwd(UpdateKind::Always));
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().with_cwd(UpdateKind::Always),
+    );
     sys.processes()
         .iter()
         .filter_map(|(pid, p)| Some((p.cwd()?.to_path_buf(), format!("{} ({pid})", p.name().to_string_lossy()))))
@@ -212,7 +241,9 @@ fn mtime_ms(p: &Path) -> u64 {
 }
 
 fn regenerable(rel: &str) -> bool {
-    rel.trim_end_matches('/').split('/').any(|seg| REGENERABLE.contains(&seg) || seg.ends_with(".tsbuildinfo") || seg.ends_with(".log"))
+    rel.trim_end_matches('/')
+        .split('/')
+        .any(|seg| REGENERABLE.contains(&seg) || seg.ends_with(".tsbuildinfo") || seg.ends_with(".log"))
 }
 
 pub struct Scan {
@@ -284,7 +315,10 @@ fn inspect(repo: &Path, base: Option<&str>, raw: Raw, main: bool, cx: &Scan) -> 
             w.integrated = Some(
                 merged
                     || w.unique == Some(0)
-                    || match (git(repo, &["merge-tree", "--write-tree", b, &head]), git(repo, &["rev-parse", &format!("{b}^{{tree}}")])) {
+                    || match (
+                        git(repo, &["merge-tree", "--write-tree", b, &head]),
+                        git(repo, &["rev-parse", &format!("{b}^{{tree}}")]),
+                    ) {
                         (Some(t), Some(bt)) => t.lines().next() == Some(bt.as_str()),
                         _ => false,
                     },
@@ -308,7 +342,9 @@ fn verdict(w: &mut Worktree, cx: &Scan) -> Verdict {
     }
     match &w.owner {
         Some(Owner::T3 { title, archived: false, .. }) => w.reasons.push(format!("bound to T3 thread \"{title}\"")),
-        Some(Owner::Meshtop(m)) => w.reasons.push(format!("claimed by {} ({})", m.owner, m.task.as_deref().unwrap_or(&m.reason))),
+        Some(Owner::Meshtop(m)) => {
+            w.reasons.push(format!("claimed by {} ({})", m.owner, m.task.as_deref().unwrap_or(&m.reason)))
+        }
         _ => {}
     }
     if w.changed > 0 {
@@ -393,9 +429,10 @@ pub fn remove(w: &Worktree, cx: &Scan, release_claim: bool) -> Result<()> {
             }
             // `<repo>-wt/<name>` layout: drop the parent once it is empty.
             if let Some(parent) = w.path.parent()
-                && parent.file_name().is_some_and(|n| n.to_string_lossy().ends_with("-wt")) {
-                    let _ = std::fs::remove_dir(parent);
-                }
+                && parent.file_name().is_some_and(|n| n.to_string_lossy().ends_with("-wt"))
+            {
+                let _ = std::fs::remove_dir(parent);
+            }
             Ok(())
         }
         Verdict::Prunable => {
@@ -421,13 +458,22 @@ pub fn add(repo: &Path, name: &str, branch: &str, base: Option<&str>, marker: Ma
     let path = parent.join(name);
     std::fs::create_dir_all(&parent)?;
     let base = base.map(String::from).or_else(|| base_of(&top)).unwrap_or_else(|| "HEAD".into());
-    let out = Command::new("git").arg("-C").arg(&top).args(["worktree", "add", "-b", branch]).arg(&path).arg(&base).output()?;
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(&top)
+        .args(["worktree", "add", "-b", branch])
+        .arg(&path)
+        .arg(&base)
+        .output()?;
     if !out.status.success() {
         let _ = std::fs::remove_dir(&parent);
         bail!("git worktree add: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
     let gd = gitdir(&path).context("new worktree has no git dir")?;
-    paths::write_json(&gd.join("meshtop.json"), &Marker { created: paths::now_ms(), user: Some(crate::users::current()), ..marker })?;
+    paths::write_json(
+        &gd.join("meshtop.json"),
+        &Marker { created: paths::now_ms(), user: Some(crate::users::current()), ..marker },
+    )?;
     Ok(path)
 }
 
@@ -520,7 +566,14 @@ mod tests {
     #[test]
     fn owned_or_busy_worktrees_are_kept() {
         let Some((root, repo)) = setup("owned") else { return };
-        let path = add(&repo, "claimed", "claimed", Some("main"), Marker { owner: "agent".into(), reason: "peer in main".into(), ..Default::default() }).unwrap();
+        let path = add(
+            &repo,
+            "claimed",
+            "claimed",
+            Some("main"),
+            Marker { owner: "agent".into(), reason: "peer in main".into(), ..Default::default() },
+        )
+        .unwrap();
         assert!(path.ends_with("repo-wt/claimed"));
         sh(&repo, &["worktree", "add", "-q", "-b", "busy", root.join("repo-wt/busy").to_str().unwrap()]);
         let mut c = cx();

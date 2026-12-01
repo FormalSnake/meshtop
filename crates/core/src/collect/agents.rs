@@ -8,7 +8,8 @@ use sysinfo::System;
 use crate::model::Agent;
 
 /// Process names of the coding agents meshtop recognises outside Herdr.
-pub const AGENT_NAMES: &[&str] = &["claude", "codex", "opencode", "gemini", "amp", "droid", "cursor-agent", "kimi", "qwen"];
+pub const AGENT_NAMES: &[&str] =
+    &["claude", "codex", "opencode", "gemini", "amp", "droid", "cursor-agent", "kimi", "qwen"];
 
 struct Found<'a> {
     kind: &'a str,
@@ -53,7 +54,13 @@ pub fn read(herdr: Option<&Path>, sys: &System, names: &HashMap<u32, String>) ->
         let Some(kind) = AGENT_NAMES.iter().find(|n| **n == name) else { continue };
         let cwd = p.cwd().map(Path::to_path_buf).unwrap_or_default();
         let uid = p.user_id().map(|u| **u);
-        by_cwd.entry(cwd).or_default().push(Found { kind, cpu: p.cpu_usage(), mem: p.memory(), pid: p.pid().as_u32(), uid });
+        by_cwd.entry(cwd).or_default().push(Found {
+            kind,
+            cpu: p.cpu_usage(),
+            mem: p.memory(),
+            pid: p.pid().as_u32(),
+            uid,
+        });
     }
     for procs in by_cwd.values_mut() {
         procs.sort_by(|a, b| b.cpu.total_cmp(&a.cpu));

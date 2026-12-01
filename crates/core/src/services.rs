@@ -29,7 +29,10 @@ pub fn here(reg: &Registry, host: &str) -> Vec<Service> {
 }
 
 fn find(reg: &Registry, host: &str, name: &str) -> Result<Service> {
-    here(reg, host).into_iter().find(|s| s.name == name).with_context(|| format!("no service {name} in the registry for {host}"))
+    here(reg, host)
+        .into_iter()
+        .find(|s| s.name == name)
+        .with_context(|| format!("no service {name} in the registry for {host}"))
 }
 
 fn uid() -> u32 {
@@ -48,7 +51,8 @@ pub fn status(s: &Service) -> ServiceStatus {
         detail: None,
     };
     if s.kind == ServiceKind::Docker {
-        let fmt = "{{.State.Status}}|{{.State.Pid}}|{{.State.ExitCode}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}";
+        let fmt =
+            "{{.State.Status}}|{{.State.Pid}}|{{.State.ExitCode}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}";
         match docker(s, &["inspect", "-f", fmt, &s.unit]) {
             Ok(o) if o.status.success() => {
                 let text = String::from_utf8_lossy(&o.stdout);
@@ -119,7 +123,9 @@ pub fn logs(reg: &Registry, host: &str, name: &str, lines: usize) -> Result<Stri
         if cfg!(target_os = "macos") {
             bail!("{name} has no log file configured");
         }
-        let o = Command::new("journalctl").args(["--user", "-u", &s.unit, "--no-pager", "-n", &lines.to_string()]).output()?;
+        let o = Command::new("journalctl")
+            .args(["--user", "-u", &s.unit, "--no-pager", "-n", &lines.to_string()])
+            .output()?;
         return Ok(String::from_utf8_lossy(&o.stdout).into_owned());
     }
     let mut out = String::new();

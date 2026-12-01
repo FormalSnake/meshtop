@@ -101,7 +101,14 @@ pub fn read_skill(dir: &Path) -> Result<Skill> {
     let text = std::fs::read_to_string(dir.join("SKILL.md")).unwrap_or_default();
     let fm = frontmatter(&text);
     let (hash, files, bytes) = tree_hash(dir)?;
-    Ok(Skill { name, description: fm.get("description").cloned().unwrap_or_default(), path: dir.into(), hash, files, bytes })
+    Ok(Skill {
+        name,
+        description: fm.get("description").cloned().unwrap_or_default(),
+        path: dir.into(),
+        hash,
+        files,
+        bytes,
+    })
 }
 
 fn skill_dirs(root: &Path) -> Vec<PathBuf> {
@@ -260,7 +267,9 @@ pub fn target_status(reg: &Registry, t: &Target) -> Result<TargetStatus> {
                 None => (EntryState::Orphan, None),
                 Some(s) => match entry.mode {
                     InstallMode::Link if points_into(&path, &s.path) => (EntryState::Current, None),
-                    InstallMode::Link => (EntryState::Stale, link_target(&path).map(|p| format!("links to {}", p.display()))),
+                    InstallMode::Link => {
+                        (EntryState::Stale, link_target(&path).map(|p| format!("links to {}", p.display())))
+                    }
                     InstallMode::Copy => {
                         let (h, _, _) = tree_hash(&path).unwrap_or_default();
                         if h != entry.hash {
@@ -359,7 +368,11 @@ fn backup(gen_dir: &Path, target: &str, path: &Path) -> Result<PathBuf> {
 
 fn remove(path: &Path) -> Result<()> {
     let meta = std::fs::symlink_metadata(path)?;
-    if meta.is_dir() { std::fs::remove_dir_all(path)? } else { std::fs::remove_file(path)? }
+    if meta.is_dir() {
+        std::fs::remove_dir_all(path)?
+    } else {
+        std::fs::remove_file(path)?
+    }
     Ok(())
 }
 
@@ -405,7 +418,8 @@ fn install(t: &Target, dir: &Path, skill: &Skill) -> Result<()> {
 
 pub fn sync(reg: &Registry, only: Option<&str>, opts: &SyncOptions) -> Result<Generation> {
     let skills: BTreeMap<String, Skill> = catalog(reg)?.into_iter().map(|s| (s.name.clone(), s)).collect();
-    let mut generation = Generation { id: generation_id(), created: paths::now_ms(), revision: reg.revision(), ..Default::default() };
+    let mut generation =
+        Generation { id: generation_id(), created: paths::now_ms(), revision: reg.revision(), ..Default::default() };
     let gen_dir = backups_root().join(&generation.id);
 
     for t in &reg.manifest.targets {
@@ -424,13 +438,30 @@ pub fn sync(reg: &Registry, only: Option<&str>, opts: &SyncOptions) -> Result<Ge
             let path = dir.join(&e.name);
             let skill = skills.get(&e.name);
             let action = match (&e.state, skill) {
-                (EntryState::Current | EntryState::Foreign | EntryState::Backup | EntryState::Duplicate | EntryState::Excluded, _) => continue,
+                (
+                    EntryState::Current
+                    | EntryState::Foreign
+                    | EntryState::Backup
+                    | EntryState::Duplicate
+                    | EntryState::Excluded,
+                    _,
+                ) => continue,
                 (EntryState::Edited, _) if !opts.force => {
-                    generation.changes.push(Change { target: t.name.clone(), name: e.name.clone(), action: "kept edited copy (use --force)".into(), backup: None });
+                    generation.changes.push(Change {
+                        target: t.name.clone(),
+                        name: e.name.clone(),
+                        action: "kept edited copy (use --force)".into(),
+                        backup: None,
+                    });
                     continue;
                 }
                 (EntryState::Conflict, _) if !opts.adopt => {
-                    generation.changes.push(Change { target: t.name.clone(), name: e.name.clone(), action: "skipped foreign entry (use --adopt)".into(), backup: None });
+                    generation.changes.push(Change {
+                        target: t.name.clone(),
+                        name: e.name.clone(),
+                        action: "skipped foreign entry (use --adopt)".into(),
+                        backup: None,
+                    });
                     continue;
                 }
                 (EntryState::Orphan, _) => "removed",
@@ -439,14 +470,16 @@ pub fn sync(reg: &Registry, only: Option<&str>, opts: &SyncOptions) -> Result<Ge
                 (EntryState::Stale | EntryState::Edited, Some(_)) => "updated",
                 _ => continue,
             };
-            let mut change = Change { target: t.name.clone(), name: e.name.clone(), action: action.into(), backup: None };
+            let mut change =
+                Change { target: t.name.clone(), name: e.name.clone(), action: action.into(), backup: None };
             if opts.dry_run {
                 generation.changes.push(change);
                 continue;
             }
             if exists(&path) {
                 // A link meshtop made carries no content worth keeping.
-                let ours_link = t.mode == InstallMode::Link && mine.skills.contains_key(&e.name) && link_target(&path).is_some();
+                let ours_link =
+                    t.mode == InstallMode::Link && mine.skills.contains_key(&e.name) && link_target(&path).is_some();
                 if ours_link {
                     remove(&path)?;
                 } else {
@@ -458,7 +491,12 @@ pub fn sync(reg: &Registry, only: Option<&str>, opts: &SyncOptions) -> Result<Ge
                     install(t, &dir, s)?;
                     mine.skills.insert(
                         s.name.clone(),
-                        Entry { mode: t.mode, hash: s.hash.clone(), installed: paths::now_ms(), revision: generation.revision.clone() },
+                        Entry {
+                            mode: t.mode,
+                            hash: s.hash.clone(),
+                            installed: paths::now_ms(),
+                            revision: generation.revision.clone(),
+                        },
                     );
                 }
                 _ => {
@@ -471,7 +509,12 @@ pub fn sync(reg: &Registry, only: Option<&str>, opts: &SyncOptions) -> Result<Ge
             paths::write_json(&installed_path(&t.name), &mine)?;
         }
     }
-    if !opts.dry_run && generation.changes.iter().any(|c| c.backup.is_some() || matches!(c.action.as_str(), "installed" | "updated" | "adopted" | "removed")) {
+    if !opts.dry_run
+        && generation
+            .changes
+            .iter()
+            .any(|c| c.backup.is_some() || matches!(c.action.as_str(), "installed" | "updated" | "adopted" | "removed"))
+    {
         paths::write_json(&gen_dir.join("generation.json"), &generation)?;
     }
     Ok(generation)
@@ -479,7 +522,8 @@ pub fn sync(reg: &Registry, only: Option<&str>, opts: &SyncOptions) -> Result<Ge
 
 /// Moves backup-named leftovers and plugin duplicates out of discovery.
 pub fn doctor_fix(reg: &Registry, dry_run: bool) -> Result<Generation> {
-    let mut generation = Generation { id: generation_id(), created: paths::now_ms(), revision: reg.revision(), ..Default::default() };
+    let mut generation =
+        Generation { id: generation_id(), created: paths::now_ms(), revision: reg.revision(), ..Default::default() };
     let gen_dir = backups_root().join(&generation.id);
     for t in &reg.manifest.targets {
         let status = target_status(reg, t)?;
@@ -487,7 +531,12 @@ pub fn doctor_fix(reg: &Registry, dry_run: bool) -> Result<Generation> {
         for e in status.entries.iter().filter(|e| matches!(e.state, EntryState::Backup | EntryState::Duplicate)) {
             let path = status.dir.join(&e.name);
             let backup = if dry_run { None } else { Some(backup(&gen_dir, &t.name, &path)?) };
-            generation.changes.push(Change { target: t.name.clone(), name: e.name.clone(), action: "moved out of discovery".into(), backup });
+            generation.changes.push(Change {
+                target: t.name.clone(),
+                name: e.name.clone(),
+                action: "moved out of discovery".into(),
+                backup,
+            });
         }
     }
     if !dry_run && !generation.changes.is_empty() {
@@ -516,7 +565,8 @@ pub fn rollback(reg: &Registry, id: Option<&str>) -> Result<Generation> {
         Some(id) => all.iter().find(|g| g.id == id).with_context(|| format!("no generation {id}"))?,
         None => all.first().context("no generations to roll back")?,
     };
-    let mut undo = Generation { id: generation_id(), created: paths::now_ms(), revision: reg.revision(), ..Default::default() };
+    let mut undo =
+        Generation { id: generation_id(), created: paths::now_ms(), revision: reg.revision(), ..Default::default() };
     let undo_dir = backups_root().join(&undo.id);
     for c in g.changes.iter().rev() {
         let Some(t) = reg.manifest.targets.iter().find(|t| t.name == c.target) else { continue };
@@ -524,14 +574,24 @@ pub fn rollback(reg: &Registry, id: Option<&str>) -> Result<Generation> {
         let installed_something = matches!(c.action.as_str(), "installed" | "updated" | "adopted");
         if installed_something && exists(&path) {
             let b = backup(&undo_dir, &t.name, &path)?;
-            undo.changes.push(Change { target: t.name.clone(), name: c.name.clone(), action: "removed".into(), backup: Some(b) });
+            undo.changes.push(Change {
+                target: t.name.clone(),
+                name: c.name.clone(),
+                action: "removed".into(),
+                backup: Some(b),
+            });
         }
         if let Some(b) = &c.backup {
             if exists(&path) {
                 bail!("{} exists; not restoring {} over it", path.display(), b.display());
             }
             std::fs::rename(b, &path).or_else(|_| copy_tree(b, &path))?;
-            undo.changes.push(Change { target: t.name.clone(), name: c.name.clone(), action: "restored".into(), backup: None });
+            undo.changes.push(Change {
+                target: t.name.clone(),
+                name: c.name.clone(),
+                action: "restored".into(),
+                backup: None,
+            });
         }
     }
     for (target, prev) in &g.previous {
@@ -567,8 +627,8 @@ pub fn write_file(reg: &Registry, name: &str, rel: &str, content: &str) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::registry::Manifest;
     use crate::paths::TEST_ENV as ENV;
+    use crate::registry::Manifest;
 
     struct Fixture {
         root: PathBuf,
@@ -580,7 +640,11 @@ mod tests {
         let skills = root.join("registry/skills");
         for name in ["alpha", "beta"] {
             std::fs::create_dir_all(skills.join(name)).unwrap();
-            std::fs::write(skills.join(name).join("SKILL.md"), format!("---\nname: {name}\ndescription: >\n  does {name}\n---\nbody")).unwrap();
+            std::fs::write(
+                skills.join(name).join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: >\n  does {name}\n---\nbody"),
+            )
+            .unwrap();
         }
         let target_dir = root.join("discovery");
         std::fs::create_dir_all(&target_dir).unwrap();

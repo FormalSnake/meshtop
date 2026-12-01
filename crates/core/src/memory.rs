@@ -124,7 +124,9 @@ pub fn get(reg: &Registry, id: &str) -> Result<Memory> {
 }
 
 fn path_for(reg: &Registry, id: &str) -> Result<PathBuf> {
-    let ok = !id.is_empty() && id.len() <= 80 && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    let ok = !id.is_empty()
+        && id.len() <= 80
+        && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
     if !ok {
         bail!("memory id {id:?} must be kebab-case [a-z0-9-], at most 80 chars");
     }
@@ -263,10 +265,11 @@ pub fn render_view(mems: &[&Memory], all: usize, max_lines: usize) -> String {
 /// rest of the file as it was.
 pub fn splice(existing: &str, block: &str) -> String {
     if let (Some(a), Some(b)) = (existing.find(BEGIN), existing.find(END))
-        && a < b {
-            let after = &existing[b + END.len()..];
-            return format!("{}{}{}", &existing[..a], block.trim_end(), after);
-        }
+        && a < b
+    {
+        let after = &existing[b + END.len()..];
+        return format!("{}{}{}", &existing[..a], block.trim_end(), after);
+    }
     if existing.trim().is_empty() {
         return block.to_string();
     }
@@ -328,7 +331,13 @@ mod tests {
 
     fn mem(id: &str, scope: &str, body: &str) -> Memory {
         Memory {
-            meta: Meta { id: id.into(), scope: scope.into(), kind: "fact".into(), status: "active".into(), ..Default::default() },
+            meta: Meta {
+                id: id.into(),
+                scope: scope.into(),
+                kind: "fact".into(),
+                status: "active".into(),
+                ..Default::default()
+            },
             body: body.into(),
             path: PathBuf::new(),
         }

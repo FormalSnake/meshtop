@@ -86,7 +86,11 @@ impl Progress {
     }
 
     pub fn install_job(&self, i: &Intent) -> String {
-        if self.install_attempt == 0 { format!("{}-install", i.id) } else { format!("{}-install-{}", i.id, self.install_attempt) }
+        if self.install_attempt == 0 {
+            format!("{}-install", i.id)
+        } else {
+            format!("{}-install-{}", i.id, self.install_attempt)
+        }
     }
 }
 
@@ -159,11 +163,18 @@ pub fn retry_install(id: &str) -> Result<Progress> {
 pub enum JobSeen {
     Absent,
     /// `auth`: evidence the job needs an authorization it cannot get.
-    Present { state: State, code: Option<i32>, auth: Option<String> },
+    Present {
+        state: State,
+        code: Option<i32>,
+        auth: Option<String>,
+    },
 }
 
 pub enum TargetSeen {
-    Ready { boot_id: Option<String>, hostname: Option<String> },
+    Ready {
+        boot_id: Option<String>,
+        hostname: Option<String>,
+    },
     /// Waiting cannot fix it: the wrong machine, a rejected key.
     Blocked(String),
     NotYet(String),
@@ -264,7 +275,15 @@ pub fn drive(intent: &Intent, mut p: Progress, ops: &dyn Ops, t: &Tuning) -> Res
                 let id = p.build_job(intent);
                 let seen = match ops.job(&host, &id) {
                     Some(JobSeen::Absent) => {
-                        let spec = Spec { id: id.clone(), cmd: b.cmd.clone(), cwd: b.cwd.clone(), owner: format!("deliver {}", intent.id), locks: vec![format!("deliver-build:{}", intent.id)], env: env(intent, &p), ..Default::default() };
+                        let spec = Spec {
+                            id: id.clone(),
+                            cmd: b.cmd.clone(),
+                            cwd: b.cwd.clone(),
+                            owner: format!("deliver {}", intent.id),
+                            locks: vec![format!("deliver-build:{}", intent.id)],
+                            env: env(intent, &p),
+                            ..Default::default()
+                        };
                         ops.start(&host, &spec)
                     }
                     other => other,
@@ -292,8 +311,14 @@ pub fn drive(intent: &Intent, mut p: Progress, ops: &dyn Ops, t: &Tuning) -> Res
                         let why = format!("built on {host}: {}", p.artifact.as_deref().unwrap_or("(no output)"));
                         set(&mut p, Phase::WaitingTarget, why)?;
                     }
-                    Some(JobSeen::Present { state: State::Lost, .. }) => set(&mut p, Phase::Unknown, format!("build {id} on {host} has no result; check its log before starting again"))?,
-                    Some(JobSeen::Present { state, code, auth }) => set(&mut p, Phase::Failed, ended("build", &id, &host, &state, code, auth))?,
+                    Some(JobSeen::Present { state: State::Lost, .. }) => set(
+                        &mut p,
+                        Phase::Unknown,
+                        format!("build {id} on {host} has no result; check its log before starting again"),
+                    )?,
+                    Some(JobSeen::Present { state, code, auth }) => {
+                        set(&mut p, Phase::Failed, ended("build", &id, &host, &state, code, auth))?
+                    }
                 }
             }
             Phase::WaitingTarget => {
@@ -302,13 +327,16 @@ pub fn drive(intent: &Intent, mut p: Progress, ops: &dyn Ops, t: &Tuning) -> Res
                 let limit = if p.detail.starts_with("waiting for") { slice } else { Duration::ZERO };
                 match ops.target(&intent.target, &want, limit, false) {
                     TargetSeen::Ready { .. } => set(&mut p, Phase::Installing, format!("{} is ready", intent.target))?,
-                    TargetSeen::Blocked(why) => set(&mut p, Phase::Failed, format!("{} cannot take the install: {why}", intent.target))?,
+                    TargetSeen::Blocked(why) => {
+                        set(&mut p, Phase::Failed, format!("{} cannot take the install: {why}", intent.target))?
+                    }
                     TargetSeen::NotYet(why) => note(&mut p, format!("waiting for {}: {why}", intent.target))?,
                     TargetSeen::Cancelled => return Ok(p),
                 }
             }
             Phase::Installing => {
-                let host = p.install_host.clone().or_else(|| intent.install.host.clone()).unwrap_or_else(|| ops.local_host());
+                let host =
+                    p.install_host.clone().or_else(|| intent.install.host.clone()).unwrap_or_else(|| ops.local_host());
                 let id = p.install_job(intent);
                 let seen = match ops.job(&host, &id) {
                     Some(JobSeen::Absent) => {
@@ -322,17 +350,33 @@ pub fn drive(intent: &Intent, mut p: Progress, ops: &dyn Ops, t: &Tuning) -> Res
                                 p.install_host = Some(host.clone());
                             }
                             TargetSeen::Blocked(why) => {
-                                set(&mut p, Phase::Failed, format!("{} cannot take the install: {why}", intent.target))?;
+                                set(
+                                    &mut p,
+                                    Phase::Failed,
+                                    format!("{} cannot take the install: {why}", intent.target),
+                                )?;
                                 continue;
                             }
                             TargetSeen::NotYet(why) => {
-                                set(&mut p, Phase::WaitingTarget, format!("{} went away before the install: {why}", intent.target))?;
+                                set(
+                                    &mut p,
+                                    Phase::WaitingTarget,
+                                    format!("{} went away before the install: {why}", intent.target),
+                                )?;
                                 continue;
                             }
                             TargetSeen::Cancelled => return Ok(p),
                         }
                         let i = &intent.install;
-                        let spec = Spec { id: id.clone(), cmd: i.cmd.clone(), cwd: i.cwd.clone(), owner: format!("deliver {}", intent.id), locks: vec![format!("deliver-install:{}", intent.target)], env: env(intent, &p), ..Default::default() };
+                        let spec = Spec {
+                            id: id.clone(),
+                            cmd: i.cmd.clone(),
+                            cwd: i.cwd.clone(),
+                            owner: format!("deliver {}", intent.id),
+                            locks: vec![format!("deliver-install:{}", intent.target)],
+                            env: env(intent, &p),
+                            ..Default::default()
+                        };
                         save(&intent.id, &p)?;
                         ops.start(&host, &spec)
                     }
@@ -356,11 +400,20 @@ pub fn drive(intent: &Intent, mut p: Progress, ops: &dyn Ops, t: &Tuning) -> Res
                         note(&mut p, format!("installing from {host} ({id})"))?;
                         let _ = ops.wait_job(&host, &id, slice);
                     }
-                    Some(JobSeen::Present { state: State::Succeeded, .. }) => set(&mut p, Phase::Done, format!("installed on {} by {id}", intent.target))?,
-                    Some(JobSeen::Present { state: State::Lost, .. }) => {
-                        set(&mut p, Phase::Unknown, format!("install {id} on {host} has no result; check {} and its log, then `meshtop deliver resume {} --retry-install` if running it again is safe", intent.target, intent.id))?
+                    Some(JobSeen::Present { state: State::Succeeded, .. }) => {
+                        set(&mut p, Phase::Done, format!("installed on {} by {id}", intent.target))?
                     }
-                    Some(JobSeen::Present { state, code, auth }) => set(&mut p, Phase::Failed, ended("install", &id, &host, &state, code, auth))?,
+                    Some(JobSeen::Present { state: State::Lost, .. }) => set(
+                        &mut p,
+                        Phase::Unknown,
+                        format!(
+                            "install {id} on {host} has no result; check {} and its log, then `meshtop deliver resume {} --retry-install` if running it again is safe",
+                            intent.target, intent.id
+                        ),
+                    )?,
+                    Some(JobSeen::Present { state, code, auth }) => {
+                        set(&mut p, Phase::Failed, ended("install", &id, &host, &state, code, auth))?
+                    }
                 }
             }
             Phase::Done | Phase::Failed | Phase::Unknown => {}
@@ -373,7 +426,12 @@ fn env(i: &Intent, p: &Progress) -> BTreeMap<String, String> {
     let mut e = BTreeMap::new();
     e.insert("MESHTOP_DELIVERY".into(), i.id.clone());
     e.insert("MESHTOP_TARGET".into(), i.target.clone());
-    for (k, v) in [("MESHTOP_REV", &i.rev), ("MESHTOP_ARTIFACT", &p.artifact), ("MESHTOP_BUILD_HOST", &p.build_host), ("MESHTOP_TARGET_BOOT", &p.target_boot)] {
+    for (k, v) in [
+        ("MESHTOP_REV", &i.rev),
+        ("MESHTOP_ARTIFACT", &p.artifact),
+        ("MESHTOP_BUILD_HOST", &p.build_host),
+        ("MESHTOP_TARGET_BOOT", &p.target_boot),
+    ] {
         if let Some(v) = v {
             e.insert(k.into(), v.clone());
         }
@@ -473,8 +531,17 @@ mod tests {
             target: "e1504g".into(),
             os: Some("linux".into()),
             rev: Some("abc123".into()),
-            build: Some(Step { cmd: vec!["fspec".into(), "build".into()], role: Some("builder".into()), heavy: true, ..Default::default() }),
-            install: Step { cmd: vec!["fspec".into(), "apply".into()], host: Some("g815".into()), ..Default::default() },
+            build: Some(Step {
+                cmd: vec!["fspec".into(), "build".into()],
+                role: Some("builder".into()),
+                heavy: true,
+                ..Default::default()
+            }),
+            install: Step {
+                cmd: vec!["fspec".into(), "apply".into()],
+                host: Some("g815".into()),
+                ..Default::default()
+            },
             owner: "test".into(),
             created: 0,
             expires: 1_000_000,
@@ -497,7 +564,12 @@ mod tests {
     fn offline_target_gets_the_build_when_it_comes_back() {
         with_state(|| {
             let w = World::default();
-            *w.target.borrow_mut() = vec!["unreachable: tailscale reports e1504g offline", "running windows, waiting for linux", "ready", "ready"];
+            *w.target.borrow_mut() = vec![
+                "unreachable: tailscale reports e1504g offline",
+                "running windows, waiting for linux",
+                "ready",
+                "ready",
+            ];
             let i = intent("trip");
             let p = drive(&i, create(&i).unwrap(), &w, &T).unwrap();
             assert_eq!(p.phase, Phase::Done, "{}", p.detail);

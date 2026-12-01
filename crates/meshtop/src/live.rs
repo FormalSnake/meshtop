@@ -87,7 +87,8 @@ pub fn snapshot(detail: Option<&str>) -> Result<Value> {
                 Status::Up => ("up", None),
                 Status::Down(r) => ("down", Some(r.clone())),
             };
-            let mut snap = h.snap.as_ref().map(|s| serde_json::to_value(s).unwrap_or(Value::Null)).unwrap_or(Value::Null);
+            let mut snap =
+                h.snap.as_ref().map(|s| serde_json::to_value(s).unwrap_or(Value::Null)).unwrap_or(Value::Null);
             if detail != Some(h.cfg.name.as_str())
                 && let Some(o) = snap.as_object_mut()
             {

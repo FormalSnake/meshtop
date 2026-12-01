@@ -45,9 +45,10 @@ const TOUCH_ICON: &[u8] = include_bytes!("../web/apple-touch-icon.png");
 fn token() -> Result<String> {
     let path = paths::state().join("serve-token");
     if let Ok(t) = std::fs::read_to_string(&path)
-        && t.trim().len() >= 32 {
-            return Ok(t.trim().to_string());
-        }
+        && t.trim().len() >= 32
+    {
+        return Ok(t.trim().to_string());
+    }
     let mut buf = [0u8; 24];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut buf)?;
     let t: String = buf.iter().map(|b| format!("{b:02x}")).collect();
@@ -64,7 +65,11 @@ pub fn run(a: ServeArgs) -> Result<i32> {
     }
     let loopback = a.listen.ip().is_loopback();
     let server = Server::http(a.listen).map_err(|e| anyhow::anyhow!("listening on {}: {e}", a.listen))?;
-    eprintln!("meshtop serve on http://{}{}", a.listen, if loopback { "" } else { " (token required: meshtop serve --token)" });
+    eprintln!(
+        "meshtop serve on http://{}{}",
+        a.listen,
+        if loopback { "" } else { " (token required: meshtop serve --token)" }
+    );
     // Jobs whose supervisor died get their final state here even when no
     // CLI call happens to look at them.
     std::thread::spawn(|| {
@@ -98,7 +103,17 @@ fn header<'a>(req: &'a Request, name: &'static str) -> Option<&'a str> {
 }
 
 fn reply(req: Request, status: u16, ctype: &str, body: Vec<u8>) {
-    send(req, status, &[("Content-Type", ctype), ("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "no-referrer")], body);
+    send(
+        req,
+        status,
+        &[
+            ("Content-Type", ctype),
+            ("Cache-Control", "no-store"),
+            ("X-Content-Type-Options", "nosniff"),
+            ("Referrer-Policy", "no-referrer"),
+        ],
+        body,
+    );
 }
 
 /// Gzips anything worth it; over Tailscale from a phone the JSON for
@@ -113,7 +128,9 @@ fn send(req: Request, status: u16, headers: &[(&str, &str)], body: Vec<u8>) {
         body
     };
     let mut r = Response::from_data(body).with_status_code(status);
-    for (k, v) in headers.iter().copied().chain(gzip.then_some(("Content-Encoding", "gzip"))).chain([("Vary", "Accept-Encoding")]) {
+    for (k, v) in
+        headers.iter().copied().chain(gzip.then_some(("Content-Encoding", "gzip"))).chain([("Vary", "Accept-Encoding")])
+    {
         r.add_header(Header::from_bytes(k, v).expect("static header"));
     }
     let _ = req.respond(r);
@@ -195,12 +212,18 @@ fn reply_json(req: Request, status: u16, v: &Value) {
 fn allowed(ctx: &Ctx, req: &Request) -> Result<Option<String>, &'static str> {
     let host = header(req, "Host").unwrap_or("");
     let host_name = host.rsplit_once(':').map_or(host, |(h, _)| h).trim_matches(['[', ']']);
-    let local_name = matches!(host_name, "localhost" | "127.0.0.1" | "::1") || ctx.allow_hosts.iter().any(|h| h.eq_ignore_ascii_case(host_name));
+    let local_name = matches!(host_name, "localhost" | "127.0.0.1" | "::1")
+        || ctx.allow_hosts.iter().any(|h| h.eq_ignore_ascii_case(host_name));
     if ctx.loopback && !local_name {
         return Err("unexpected Host header");
     }
-    let query_token = req.url().split_once('?').and_then(|(_, q)| q.split('&').find_map(|kv| kv.strip_prefix("token="))).map(String::from);
-    let cookie_token = header(req, "Cookie").and_then(|c| c.split(';').find_map(|kv| kv.trim().strip_prefix("meshtop=")).map(String::from));
+    let query_token = req
+        .url()
+        .split_once('?')
+        .and_then(|(_, q)| q.split('&').find_map(|kv| kv.strip_prefix("token=")))
+        .map(String::from);
+    let cookie_token = header(req, "Cookie")
+        .and_then(|c| c.split(';').find_map(|kv| kv.trim().strip_prefix("meshtop=")).map(String::from));
     let bearer = header(req, "Authorization").and_then(|a| a.strip_prefix("Bearer ")).map(String::from);
     let presented = bearer.or(cookie_token).or(query_token.clone());
     if !ctx.loopback && presented.as_deref() != Some(ctx.token.as_str()) {
@@ -220,7 +243,12 @@ fn handle(ctx: &Ctx, mut req: Request) {
     let url = req.url().to_string();
     let (path, query) = url.split_once('?').unwrap_or((&url, ""));
     let path = path.to_string();
-    let q = |k: &str| query.split('&').find_map(|kv| kv.strip_prefix(&format!("{k}="))).map(|v| v.replace("%2F", "/").replace('+', " "));
+    let q = |k: &str| {
+        query
+            .split('&')
+            .find_map(|kv| kv.strip_prefix(&format!("{k}=")))
+            .map(|v| v.replace("%2F", "/").replace('+', " "))
+    };
     let static_file: Option<(&str, &[u8])> = match path.as_str() {
         "/" => Some(("text/html; charset=utf-8", INDEX.as_bytes())),
         "/app.js" => Some(("text/javascript; charset=utf-8", APP_JS.as_bytes())),
@@ -237,7 +265,8 @@ fn handle(ctx: &Ctx, mut req: Request) {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         body.hash(&mut h);
         let etag = format!("\"{:016x}\"", h.finish());
-        let cookie = set_cookie.filter(|t| *t == ctx.token).map(|t| format!("meshtop={t}; HttpOnly; SameSite=Strict; Path=/"));
+        let cookie =
+            set_cookie.filter(|t| *t == ctx.token).map(|t| format!("meshtop={t}; HttpOnly; SameSite=Strict; Path=/"));
         let mut headers = vec![
             ("Content-Type", ctype),
             ("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'"),
@@ -264,7 +293,11 @@ fn handle(ctx: &Ctx, mut req: Request) {
     }
     match result {
         Ok(v) => reply_json(req, 200, &v),
-        Err(e) => reply_json(req, if e.to_string().starts_with("not found") { 404 } else { 400 }, &json!({ "error": format!("{e:#}") })),
+        Err(e) => reply_json(
+            req,
+            if e.to_string().starts_with("not found") { 404 } else { 400 },
+            &json!({ "error": format!("{e:#}") }),
+        ),
     }
 }
 
@@ -290,7 +323,8 @@ fn route(ctx: &Ctx, method: &Method, path: &str, q: &dyn Fn(&str) -> Option<Stri
             let only_cached = q("cached").is_some();
             let max_age = num("max_age", 30);
             cached(format!("hosts {max_age} {only_cached}"), Duration::from_secs(5), move || {
-                let st = hosts::status_all(&file, &[], Duration::from_secs(max_age), Duration::from_secs(8), only_cached);
+                let st =
+                    hosts::status_all(&file, &[], Duration::from_secs(max_age), Duration::from_secs(8), only_cached);
                 Ok(json!({ "schema": HOSTS_SCHEMA, "at": paths::now_ms(), "hosts": st }))
             })?
         }
@@ -304,16 +338,25 @@ fn route(ctx: &Ctx, method: &Method, path: &str, q: &dyn Fn(&str) -> Option<Stri
         }
         (Method::Post, ["api", "hosts", name, "release"]) => json!({ "released": hosts::release(name)? }),
         (Method::Get, ["api", "skills"]) => skills_view()?,
-        (Method::Get, ["api", "skills", name, "diff"]) => json!({ "diff": skills::diff(&reg, name, &q("target").unwrap_or_else(|| "claude".into()))? }),
+        (Method::Get, ["api", "skills", name, "diff"]) => {
+            json!({ "diff": skills::diff(&reg, name, &q("target").unwrap_or_else(|| "claude".into()))? })
+        }
         (Method::Post, ["api", "skills", "sync"]) => {
-            let opts = skills::SyncOptions { dry_run: input.get("dry_run").and_then(Value::as_bool).unwrap_or(true), ..Default::default() };
+            let opts = skills::SyncOptions {
+                dry_run: input.get("dry_run").and_then(Value::as_bool).unwrap_or(true),
+                ..Default::default()
+            };
             json!(skills::sync(&reg, s(input, "target").as_deref(), &opts)?)
         }
         (Method::Get, ["api", "memory"]) => {
             let today = memory::today();
             let all = memory::all(&reg);
-            let stale: Vec<Value> = memory::stale(&all, &today, 90).into_iter().map(|(m, why)| json!({ "id": m.meta.id, "why": why })).collect();
-            let list: Vec<Value> = all.iter().map(|m| json!({ "meta": m.meta, "body": m.body, "active": m.active(&today) })).collect();
+            let stale: Vec<Value> = memory::stale(&all, &today, 90)
+                .into_iter()
+                .map(|(m, why)| json!({ "id": m.meta.id, "why": why }))
+                .collect();
+            let list: Vec<Value> =
+                all.iter().map(|m| json!({ "meta": m.meta, "body": m.body, "active": m.active(&today) })).collect();
             json!({ "memories": list, "stale": stale })
         }
         (Method::Post, ["api", "memory", id, "verify"]) => {
@@ -322,7 +365,8 @@ fn route(ctx: &Ctx, method: &Method, path: &str, q: &dyn Fn(&str) -> Option<Stri
             json!({ "verified": id })
         }
         (Method::Post, ["api", "memory", id, "forget"]) => {
-            let reason = s(input, "reason").filter(|r| !r.trim().is_empty()).context("retiring a memory needs a reason")?;
+            let reason =
+                s(input, "reason").filter(|r| !r.trim().is_empty()).context("retiring a memory needs a reason")?;
             let m = memory::forget(&reg, id, &reason)?;
             commit_path(&reg, &m.path, &format!("memory: retire {id}"))?;
             export_views(&reg)?;
@@ -331,9 +375,15 @@ fn route(ctx: &Ctx, method: &Method, path: &str, q: &dyn Fn(&str) -> Option<Stri
         (Method::Get, ["api", "jobs"]) => json!({ "jobs": jobs::list() }),
         (Method::Get, ["api", "jobs", id, "logs"]) => json!({ "log": jobs::tail(id, num("lines", 200) as usize)? }),
         (Method::Post, ["api", "jobs", id, "cancel"]) => json!(jobs::cancel(id)?),
-        (Method::Get, ["api", "deliveries"]) => json!({ "deliveries": deliver::list().iter().map(|(i, p)| view(i, p)).collect::<Vec<_>>() }),
+        (Method::Get, ["api", "deliveries"]) => {
+            json!({ "deliveries": deliver::list().iter().map(|(i, p)| view(i, p)).collect::<Vec<_>>() })
+        }
         (Method::Post, ["api", "deliveries", id, "resume"]) => {
-            let p = if input.get("retry_install").and_then(Value::as_bool).unwrap_or(false) { deliver::retry_install(id)? } else { deliver::load(id)?.1 };
+            let p = if input.get("retry_install").and_then(Value::as_bool).unwrap_or(false) {
+                deliver::retry_install(id)?
+            } else {
+                deliver::load(id)?.1
+            };
             if p.phase.finished() {
                 bail!("delivery {id} is {:?}: {}", p.phase, p.detail);
             }
@@ -346,15 +396,24 @@ fn route(ctx: &Ctx, method: &Method, path: &str, q: &dyn Fn(&str) -> Option<Stri
         (Method::Get, ["api", "services"]) => cached("services".into(), Duration::from_secs(5), || {
             let reg = Registry::open(None)?;
             let host = local_host(&reg);
-            Ok(json!({ "host": host, "services": services::here(&reg, &host).iter().map(services::status).collect::<Vec<_>>() }))
+            Ok(
+                json!({ "host": host, "services": services::here(&reg, &host).iter().map(services::status).collect::<Vec<_>>() }),
+            )
         })?,
-        (Method::Get, ["api", "services", name, "logs"]) => json!({ "log": services::logs(&reg, &local_host(&reg), name, num("lines", 200) as usize)? }),
-        (Method::Post, ["api", "services", name, "restart"]) => json!(services::restart(&reg, &local_host(&reg), name)?),
+        (Method::Get, ["api", "services", name, "logs"]) => {
+            json!({ "log": services::logs(&reg, &local_host(&reg), name, num("lines", 200) as usize)? })
+        }
+        (Method::Post, ["api", "services", name, "restart"]) => {
+            json!(services::restart(&reg, &local_host(&reg), name)?)
+        }
         (Method::Get, ["api", "worktrees"]) => worktrees_view(q("repo"), num("min_idle_hours", 24))?,
         (Method::Post, ["api", "worktrees", "remove"]) => {
             let path = std::path::PathBuf::from(s(input, "path").context("path required")?);
             let (cx, list) = scan(&None, 24);
-            let w = list.iter().find(|w| w.path == path && !w.main).with_context(|| format!("not found: worktree {}", path.display()))?;
+            let w = list
+                .iter()
+                .find(|w| w.path == path && !w.main)
+                .with_context(|| format!("not found: worktree {}", path.display()))?;
             if w.verdict == worktrees::Verdict::Keep {
                 bail!("kept: {}", w.reasons.join("; "));
             }

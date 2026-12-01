@@ -249,7 +249,9 @@ fn probe_command(os: &str) -> String {
     if os == "windows" {
         format!("cmd /c \"echo {MARKER} & ver & hostname\"")
     } else {
-        format!("echo {MARKER}; uname -s; hostname; cat /proc/sys/kernel/random/boot_id 2>/dev/null || sysctl -n kern.boottime 2>/dev/null")
+        format!(
+            "echo {MARKER}; uname -s; hostname; cat /proc/sys/kernel/random/boot_id 2>/dev/null || sysctl -n kern.boottime 2>/dev/null"
+        )
     }
 }
 
@@ -274,10 +276,19 @@ fn boot_token(line: &str) -> String {
 /// Reads the probe's stdout. `expect` is the hostname the mode should
 /// answer with; a different machine behind the alias is a mismatch.
 pub fn parse_probe(mode: &Mode, expect: &str, stdout: &str) -> ModeProbe {
-    let mut p = ModeProbe { os: mode.os.clone(), ssh: mode.ssh.clone(), reach: Reach::Mismatch, detail: String::new(), hostname: None, boot_id: None };
-    let lines: Vec<&str> = stdout.lines().map(str::trim).skip_while(|l| *l != MARKER).skip(1).filter(|l| !l.is_empty()).collect();
+    let mut p = ModeProbe {
+        os: mode.os.clone(),
+        ssh: mode.ssh.clone(),
+        reach: Reach::Mismatch,
+        detail: String::new(),
+        hostname: None,
+        boot_id: None,
+    };
+    let lines: Vec<&str> =
+        stdout.lines().map(str::trim).skip_while(|l| *l != MARKER).skip(1).filter(|l| !l.is_empty()).collect();
     let Some(os_line) = lines.first() else {
-        p.detail = format!("unexpected answer: {}", stdout.lines().find(|l| !l.trim().is_empty()).unwrap_or("nothing").trim());
+        p.detail =
+            format!("unexpected answer: {}", stdout.lines().find(|l| !l.trim().is_empty()).unwrap_or("nothing").trim());
         return p;
     };
     p.hostname = lines.get(1).map(|h| h.to_string());
@@ -297,11 +308,26 @@ pub fn parse_probe(mode: &Mode, expect: &str, stdout: &str) -> ModeProbe {
 pub fn classify_ssh_error(stderr: &str) -> Reach {
     let e = stderr.to_ascii_lowercase();
     let has = |n: &[&str]| n.iter().any(|s| e.contains(s));
-    if has(&["permission denied", "host key verification failed", "remote host identification has changed", "too many authentication failures", "no matching host key"]) {
+    if has(&[
+        "permission denied",
+        "host key verification failed",
+        "remote host identification has changed",
+        "too many authentication failures",
+        "no matching host key",
+    ]) {
         Reach::AuthFailed
     } else if has(&["connection refused"]) {
         Reach::SshRefused
-    } else if has(&["timed out", "no route to host", "network is unreachable", "could not resolve", "name or service not known", "nodename nor servname", "host is down", "temporary failure in name resolution"]) {
+    } else if has(&[
+        "timed out",
+        "no route to host",
+        "network is unreachable",
+        "could not resolve",
+        "name or service not known",
+        "nodename nor servname",
+        "host is down",
+        "temporary failure in name resolution",
+    ]) {
         Reach::Unreachable
     } else if has(&["connection closed", "connection reset", "broken pipe", "kex_exchange_identification"]) {
         Reach::Timeout
@@ -342,7 +368,10 @@ pub fn tailscale_peers() -> Option<Vec<(Vec<String>, Peer)>> {
             }
         }
         let seen = p.get("LastSeen").and_then(|x| x.as_str()).filter(|s| !s.starts_with("0001")).map(String::from);
-        peers.push((names, Peer { online: p.get("Online").and_then(|x| x.as_bool()).unwrap_or(false), last_seen: seen }));
+        peers.push((
+            names,
+            Peer { online: p.get("Online").and_then(|x| x.as_bool()).unwrap_or(false), last_seen: seen },
+        ));
     }
     Some(peers)
 }
@@ -350,7 +379,11 @@ pub fn tailscale_peers() -> Option<Vec<(Vec<String>, Peer)>> {
 /// The machine an ssh alias points at, per `ssh -G`.
 fn ssh_hostname(alias: &str) -> String {
     run_bounded(Command::new("ssh").args(["-G", alias]), Duration::from_secs(3))
-        .and_then(|o| String::from_utf8_lossy(&o.stdout).lines().find_map(|l| l.strip_prefix("hostname ").map(|h| h.trim().to_ascii_lowercase())))
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .find_map(|l| l.strip_prefix("hostname ").map(|h| h.trim().to_ascii_lowercase()))
+        })
         .unwrap_or_else(|| alias.to_ascii_lowercase())
 }
 
@@ -405,13 +438,27 @@ fn expected_hostname<'a>(name: &'a str, def: &'a HostDef, mode: &'a Mode) -> &'a
     mode.hostname.as_deref().or(def.hostname.as_deref()).unwrap_or(name)
 }
 
-pub fn probe_mode(name: &str, def: &HostDef, mode: &Mode, peers: Option<&[(Vec<String>, Peer)]>, timeout: Duration) -> ModeProbe {
-    let base = |reach, detail: String| ModeProbe { os: mode.os.clone(), ssh: mode.ssh.clone(), reach, detail, hostname: None, boot_id: None };
+pub fn probe_mode(
+    name: &str,
+    def: &HostDef,
+    mode: &Mode,
+    peers: Option<&[(Vec<String>, Peer)]>,
+    timeout: Duration,
+) -> ModeProbe {
+    let base = |reach, detail: String| ModeProbe {
+        os: mode.os.clone(),
+        ssh: mode.ssh.clone(),
+        reach,
+        detail,
+        hostname: None,
+        boot_id: None,
+    };
     if let Some(p) = peers.and_then(|ps| peer_for(ps, &mode.ssh))
-        && !p.online {
-            let seen = p.last_seen.as_deref().map(|s| format!(", last seen {s}")).unwrap_or_default();
-            return base(Reach::Unreachable, format!("tailscale reports {} offline{seen}", mode.ssh));
-        }
+        && !p.online
+    {
+        let seen = p.last_seen.as_deref().map(|s| format!(", last seen {s}")).unwrap_or_default();
+        return base(Reach::Unreachable, format!("tailscale reports {} offline{seen}", mode.ssh));
+    }
     let mut cmd = Command::new("ssh");
     cmd.args(["-T", "-o", "BatchMode=yes", "-o", "LogLevel=ERROR", "-o", "StrictHostKeyChecking=yes"])
         .arg("-o")
@@ -422,7 +469,9 @@ pub fn probe_mode(name: &str, def: &HostDef, mode: &Mode, peers: Option<&[(Vec<S
     // then stalls would otherwise hold the probe forever.
     match run_until(&mut cmd, timeout + Duration::from_secs(3)) {
         None => base(Reach::Unknown, "could not run ssh".into()),
-        Some(Output { status: None, .. }) => base(Reach::Timeout, format!("no answer from {} within {}s", mode.ssh, timeout.as_secs() + 3)),
+        Some(Output { status: None, .. }) => {
+            base(Reach::Timeout, format!("no answer from {} within {}s", mode.ssh, timeout.as_secs() + 3))
+        }
         Some(Output { status: Some(255), stderr, .. }) => {
             let err = String::from_utf8_lossy(&stderr);
             base(classify_ssh_error(&err), last_line(&err))
@@ -451,11 +500,21 @@ pub fn probe(name: &str, def: &HostDef, timeout: Duration) -> Observation {
             hostname: sysinfo::System::host_name(),
             boot_id: Some(local_boot_id()),
         };
-        return Observation { at, reach: Reach::Ready, os: Some(os), via: Some("local".into()), hostname: probe.hostname.clone(), boot_id: probe.boot_id.clone(), modes: vec![probe], detail: "this machine".into() };
+        return Observation {
+            at,
+            reach: Reach::Ready,
+            os: Some(os),
+            via: Some("local".into()),
+            hostname: probe.hostname.clone(),
+            boot_id: probe.boot_id.clone(),
+            modes: vec![probe],
+            detail: "this machine".into(),
+        };
     }
     let peers = tailscale_peers();
     let modes: Vec<ModeProbe> = std::thread::scope(|s| {
-        let hs: Vec<_> = def.modes.iter().map(|m| s.spawn(|| probe_mode(name, def, m, peers.as_deref(), timeout))).collect();
+        let hs: Vec<_> =
+            def.modes.iter().map(|m| s.spawn(|| probe_mode(name, def, m, peers.as_deref(), timeout))).collect();
         hs.into_iter().filter_map(|h| h.join().ok()).collect()
     });
     observation(at, modes)
@@ -465,8 +524,16 @@ pub fn observation(at: u64, modes: Vec<ModeProbe>) -> Observation {
     let best = modes.iter().min_by_key(|m| m.reach.rank());
     let reach = best.map_or(Reach::Unknown, |m| m.reach);
     let (os, via, hostname, boot_id, detail) = match best {
-        Some(m) if m.reach == Reach::Ready => (Some(m.os.clone()), Some(m.ssh.clone()), m.hostname.clone(), m.boot_id.clone(), m.detail.clone()),
-        _ => (None, None, None, None, modes.iter().map(|m| format!("{}: {}", m.os, m.detail)).collect::<Vec<_>>().join("; ")),
+        Some(m) if m.reach == Reach::Ready => {
+            (Some(m.os.clone()), Some(m.ssh.clone()), m.hostname.clone(), m.boot_id.clone(), m.detail.clone())
+        }
+        _ => (
+            None,
+            None,
+            None,
+            None,
+            modes.iter().map(|m| format!("{}: {}", m.os, m.detail)).collect::<Vec<_>>().join("; "),
+        ),
     };
     Observation { at, reach, os, via, hostname, boot_id, modes, detail }
 }
@@ -484,9 +551,12 @@ pub fn record(name: &str, obs: Observation) -> Result<Cached> {
     let mut c = cached(name);
     if obs.reach == Reach::Ready {
         if let Some(prev) = &c.last_ready
-            && prev.boot_id.is_some() && obs.boot_id.is_some() && prev.boot_id != obs.boot_id {
-                c.boot_changed = Some(obs.at);
-            }
+            && prev.boot_id.is_some()
+            && obs.boot_id.is_some()
+            && prev.boot_id != obs.boot_id
+        {
+            c.boot_changed = Some(obs.at);
+        }
         c.last_ready = Some(obs.clone());
     }
     c.latest = Some(obs);
@@ -498,13 +568,19 @@ pub fn record(name: &str, obs: Observation) -> Result<Cached> {
 /// is none. Callers asking at once share one probe: the first takes the
 /// host's lock and probes, the rest wait on the lock and read its result.
 pub fn observe_with(name: &str, max_age: Duration, probe: &dyn Fn() -> Observation) -> Result<Cached> {
-    let fresh = |c: &Cached| c.latest.as_ref().is_some_and(|o| paths::now_ms().saturating_sub(o.at) < max_age.as_millis() as u64);
+    let fresh = |c: &Cached| {
+        c.latest.as_ref().is_some_and(|o| paths::now_ms().saturating_sub(o.at) < max_age.as_millis() as u64)
+    };
     let c = cached(name);
     if fresh(&c) {
         return Ok(c);
     }
     std::fs::create_dir_all(cache_dir())?;
-    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(cache_dir().join(format!("{name}.lock")))?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(cache_dir().join(format!("{name}.lock")))?;
     // Held at most one probe long, which is bounded by its own deadline.
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
         return Err(std::io::Error::last_os_error()).context("locking the host cache");
@@ -553,7 +629,12 @@ pub fn status_from(name: &str, def: &HostDef, c: &Cached, max_age: Duration, hol
         hostname: if ready { latest.and_then(|o| o.hostname.clone()) } else { None },
         boot_id: if ready { latest.and_then(|o| o.boot_id.clone()) } else { None },
         boot_changed: c.boot_changed,
-        last_known: c.last_ready.as_ref().map(|o| LastKnown { os: o.os.clone().unwrap_or_default(), at: o.at, hostname: o.hostname.clone(), boot_id: o.boot_id.clone() }),
+        last_known: c.last_ready.as_ref().map(|o| LastKnown {
+            os: o.os.clone().unwrap_or_default(),
+            at: o.at,
+            hostname: o.hostname.clone(),
+            boot_id: o.boot_id.clone(),
+        }),
         modes: if fresh { latest.map(|o| o.modes.clone()).unwrap_or_default() } else { vec![] },
         os,
         roles,
@@ -568,15 +649,26 @@ pub fn status_from(name: &str, def: &HostDef, c: &Cached, max_age: Duration, hol
 /// Status of the named hosts (all when empty), probing in parallel only
 /// those whose cached observation is older than `max_age`. `cached_only`
 /// never probes.
-pub fn status_all(file: &HostsFile, only: &[String], max_age: Duration, timeout: Duration, cached_only: bool) -> Vec<HostStatus> {
+pub fn status_all(
+    file: &HostsFile,
+    only: &[String],
+    max_age: Duration,
+    timeout: Duration,
+    cached_only: bool,
+) -> Vec<HostStatus> {
     let holds = holds();
-    let picked: Vec<(&String, &HostDef)> = file.hosts.iter().filter(|(n, _)| only.is_empty() || only.contains(n)).collect();
+    let picked: Vec<(&String, &HostDef)> =
+        file.hosts.iter().filter(|(n, _)| only.is_empty() || only.contains(n)).collect();
     std::thread::scope(|s| {
         let hs: Vec<_> = picked
             .iter()
             .map(|(name, def)| {
                 s.spawn(|| {
-                    let c = if cached_only { cached(name) } else { observe(name, def, max_age, timeout).unwrap_or_else(|_| cached(name)) };
+                    let c = if cached_only {
+                        cached(name)
+                    } else {
+                        observe(name, def, max_age, timeout).unwrap_or_else(|_| cached(name))
+                    };
                     status_from(name, def, &c, max_age, &holds)
                 })
             })
@@ -638,21 +730,25 @@ pub fn meets(s: &HostStatus, want: &Want) -> Result<(), (bool, String)> {
         return Err((false, "no fresh observation".into()));
     }
     if s.reach != Reach::Ready {
-        let relevant: Vec<&ModeProbe> = s.modes.iter().filter(|m| want.os.as_ref().is_none_or(|os| &m.os == os)).collect();
-        let permanent = !relevant.is_empty() && relevant.iter().all(|m| matches!(m.reach, Reach::AuthFailed | Reach::Mismatch));
+        let relevant: Vec<&ModeProbe> =
+            s.modes.iter().filter(|m| want.os.as_ref().is_none_or(|os| &m.os == os)).collect();
+        let permanent =
+            !relevant.is_empty() && relevant.iter().all(|m| matches!(m.reach, Reach::AuthFailed | Reach::Mismatch));
         return Err((permanent, format!("{}: {}", s.reach.as_str(), s.detail)));
     }
     if let Some(os) = &want.os
-        && s.os.as_ref() != Some(os) {
-            return Err((false, format!("running {}, waiting for {os}", s.os.as_deref().unwrap_or("?"))));
-        }
+        && s.os.as_ref() != Some(os)
+    {
+        return Err((false, format!("running {}, waiting for {os}", s.os.as_deref().unwrap_or("?"))));
+    }
     if let Some(h) = &s.hold {
         return Err((false, format!("held: {}", h.reason)));
     }
     if let Some(role) = &want.role
-        && let Some(why) = unsuitable(s, role, want.heavy) {
-            return Err((false, why));
-        }
+        && let Some(why) = unsuitable(s, role, want.heavy)
+    {
+        return Err((false, why));
+    }
     Ok(())
 }
 
@@ -664,7 +760,9 @@ pub fn run_check(s: &HostStatus, cmd: &str, timeout: Duration) -> Result<(), Str
         c
     } else {
         let mut c = Command::new("ssh");
-        c.args(["-T", "-o", "BatchMode=yes", "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=8"]).arg(s.via.as_deref().unwrap_or(&s.name)).arg(cmd);
+        c.args(["-T", "-o", "BatchMode=yes", "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=8"])
+            .arg(s.via.as_deref().unwrap_or(&s.name))
+            .arg(cmd);
         c
     };
     match run_until(&mut c, timeout) {
@@ -728,10 +826,18 @@ pub fn wait(w: &Waiter, want: &Want, timeout: Duration, interval: Duration) -> W
         let s = (w.observe)(max_age);
         let why = match meets(&s, want) {
             Ok(()) => match want.check.as_ref().map(|_| (w.check)(&s)) {
-                None | Some(Ok(())) => return WaitResult { end: WaitEnd::Ready, status: s, waited_ms: start.elapsed().as_millis() as u64 },
+                None | Some(Ok(())) => {
+                    return WaitResult { end: WaitEnd::Ready, status: s, waited_ms: start.elapsed().as_millis() as u64 };
+                }
                 Some(Err(e)) => e,
             },
-            Err((true, why)) => return WaitResult { end: WaitEnd::Blocked(why), status: s, waited_ms: start.elapsed().as_millis() as u64 },
+            Err((true, why)) => {
+                return WaitResult {
+                    end: WaitEnd::Blocked(why),
+                    status: s,
+                    waited_ms: start.elapsed().as_millis() as u64,
+                };
+            }
             Err((false, why)) => why,
         };
         let next = (Instant::now() + interval).min(deadline);
@@ -739,10 +845,18 @@ pub fn wait(w: &Waiter, want: &Want, timeout: Duration, interval: Duration) -> W
         let mut last_wake = Instant::now();
         loop {
             if w.cancel.load(Ordering::Relaxed) {
-                return WaitResult { end: WaitEnd::Cancelled(why), status: s, waited_ms: start.elapsed().as_millis() as u64 };
+                return WaitResult {
+                    end: WaitEnd::Cancelled(why),
+                    status: s,
+                    waited_ms: start.elapsed().as_millis() as u64,
+                };
             }
             if Instant::now() >= deadline {
-                return WaitResult { end: WaitEnd::Deadline(why), status: s, waited_ms: start.elapsed().as_millis() as u64 };
+                return WaitResult {
+                    end: WaitEnd::Deadline(why),
+                    status: s,
+                    waited_ms: start.elapsed().as_millis() as u64,
+                };
             }
             if Instant::now() >= next {
                 break;
@@ -762,7 +876,12 @@ pub fn wait(w: &Waiter, want: &Want, timeout: Duration, interval: Duration) -> W
 /// True when tailscale now reports online an alias the last observation
 /// found offline, so the waiter probes now instead of at the next interval.
 pub fn tailscale_wake(last: &HostStatus) -> bool {
-    let offline: Vec<&str> = last.modes.iter().filter(|m| m.reach == Reach::Unreachable && m.detail.starts_with("tailscale")).map(|m| m.ssh.as_str()).collect();
+    let offline: Vec<&str> = last
+        .modes
+        .iter()
+        .filter(|m| m.reach == Reach::Unreachable && m.detail.starts_with("tailscale"))
+        .map(|m| m.ssh.as_str())
+        .collect();
     if offline.is_empty() {
         return false;
     }
@@ -812,7 +931,14 @@ mod tests {
     }
 
     fn mp(os: &str, ssh: &str, reach: Reach, detail: &str) -> ModeProbe {
-        ModeProbe { os: os.into(), ssh: ssh.into(), reach, detail: detail.into(), hostname: None, boot_id: Some("b1".into()) }
+        ModeProbe {
+            os: os.into(),
+            ssh: ssh.into(),
+            reach,
+            detail: detail.into(),
+            hostname: None,
+            boot_id: Some("b1".into()),
+        }
     }
 
     fn cache(age_ms: u64, modes: Vec<ModeProbe>) -> Cached {
@@ -823,7 +949,13 @@ mod tests {
     const MIN: Duration = Duration::from_secs(60);
 
     fn in_windows() -> HostStatus {
-        let c = cache(0, vec![mp("linux", "g815", Reach::Unreachable, "tailscale reports g815 offline"), mp("windows", "windows", Reach::Ready, "windows via windows")]);
+        let c = cache(
+            0,
+            vec![
+                mp("linux", "g815", Reach::Unreachable, "tailscale reports g815 offline"),
+                mp("windows", "windows", Reach::Ready, "windows via windows"),
+            ],
+        );
         status_from("g815", &g815(), &c, MIN, &[])
     }
 
@@ -851,7 +983,13 @@ mod tests {
 
     #[test]
     fn linux_boot_builds_unless_held() {
-        let c = cache(0, vec![mp("linux", "g815", Reach::Ready, "linux via g815"), mp("windows", "windows", Reach::Unreachable, "timed out")]);
+        let c = cache(
+            0,
+            vec![
+                mp("linux", "g815", Reach::Ready, "linux via g815"),
+                mp("windows", "windows", Reach::Unreachable, "timed out"),
+            ],
+        );
         let s = status_from("g815", &g815(), &c, MIN, &[]);
         assert_eq!(pick(std::slice::from_ref(&s), "builder", true).unwrap().name, "g815");
         let hold = Hold { host: "g815".into(), reason: "gaming".into(), until: None, created: 0, user: None };
@@ -882,14 +1020,21 @@ mod tests {
         let def = g815();
         let linux = &def.modes[0];
         let ok = parse_probe(linux, "g815", "motd line\nmeshtop-probe\nLinux\ng815\n1f2e-boot\n");
-        assert_eq!((ok.reach, ok.hostname.as_deref(), ok.boot_id.as_deref()), (Reach::Ready, Some("g815"), Some("1f2e-boot")));
+        assert_eq!(
+            (ok.reach, ok.hostname.as_deref(), ok.boot_id.as_deref()),
+            (Reach::Ready, Some("g815"), Some("1f2e-boot"))
+        );
         let wrong_os = parse_probe(linux, "g815", "meshtop-probe\nDarwin\ng815\n");
         assert_eq!(wrong_os.reach, Reach::Mismatch);
         assert!(wrong_os.detail.contains("expected linux"), "{}", wrong_os.detail);
         let wrong_box = parse_probe(linux, "g815", "meshtop-probe\nLinux\ne1504g\nx\n");
         assert!(wrong_box.reach == Reach::Mismatch && wrong_box.detail.contains("expected g815"));
         assert_eq!(parse_probe(linux, "g815", "Welcome to fish\n").reach, Reach::Mismatch);
-        let win = parse_probe(&def.modes[1], "DESKTOP-VJMK52D", "meshtop-probe\r\n\r\nMicrosoft Windows [Version 10.0.26100]\r\nDESKTOP-VJMK52D\r\n");
+        let win = parse_probe(
+            &def.modes[1],
+            "DESKTOP-VJMK52D",
+            "meshtop-probe\r\n\r\nMicrosoft Windows [Version 10.0.26100]\r\nDESKTOP-VJMK52D\r\n",
+        );
         assert_eq!(win.reach, Reach::Ready, "{}", win.detail);
         assert_eq!(boot_token("{ sec = 1793000000, usec = 12 } Tue Oct 27"), "sec=1793000000");
     }
@@ -909,16 +1054,23 @@ mod tests {
     }
 
     fn e1504g(reach: Reach) -> HostStatus {
-        let def: HostDef = toml::from_str("[[modes]]\nos = \"linux\"\nssh = \"e1504g\"\nroles = [\"dev-client\"]\n").unwrap();
+        let def: HostDef =
+            toml::from_str("[[modes]]\nos = \"linux\"\nssh = \"e1504g\"\nroles = [\"dev-client\"]\n").unwrap();
         status_from("e1504g", &def, &cache(0, vec![mp("linux", "e1504g", reach, "x")]), MIN, &[])
     }
 
     #[test]
     fn wait_returns_once_the_host_comes_back() {
         let calls = AtomicUsize::new(0);
-        let observe = |_| e1504g(if calls.fetch_add(1, Ordering::SeqCst) < 2 { Reach::Unreachable } else { Reach::Ready });
+        let observe =
+            |_| e1504g(if calls.fetch_add(1, Ordering::SeqCst) < 2 { Reach::Unreachable } else { Reach::Ready });
         let cancel = AtomicBool::new(false);
-        let r = wait(&quiet_waiter(&observe, &cancel), &Want { os: Some("linux".into()), ..Default::default() }, Duration::from_secs(5), Duration::from_millis(20));
+        let r = wait(
+            &quiet_waiter(&observe, &cancel),
+            &Want { os: Some("linux".into()), ..Default::default() },
+            Duration::from_secs(5),
+            Duration::from_millis(20),
+        );
         assert_eq!((r.end.clone(), r.exit_code()), (WaitEnd::Ready, 0));
         assert_eq!(calls.load(Ordering::SeqCst), 3);
         assert!(r.waited_ms < 1000, "{}", r.waited_ms);
@@ -951,11 +1103,22 @@ mod tests {
         let cancel = AtomicBool::new(false);
         for reach in [Reach::AuthFailed, Reach::Mismatch] {
             let observe = |_| e1504g(reach);
-            let r = wait(&quiet_waiter(&observe, &cancel), &Want::default(), Duration::from_secs(60), Duration::from_secs(30));
+            let r = wait(
+                &quiet_waiter(&observe, &cancel),
+                &Want::default(),
+                Duration::from_secs(60),
+                Duration::from_secs(30),
+            );
             assert!(matches!(r.end, WaitEnd::Blocked(_)) && r.exit_code() == 1, "{:?}", r.end);
         }
         // Windows refusing our key says nothing about whether Linux will boot.
-        let c = cache(0, vec![mp("linux", "g815", Reach::Unreachable, "timed out"), mp("windows", "windows", Reach::AuthFailed, "denied")]);
+        let c = cache(
+            0,
+            vec![
+                mp("linux", "g815", Reach::Unreachable, "timed out"),
+                mp("windows", "windows", Reach::AuthFailed, "denied"),
+            ],
+        );
         let s = status_from("g815", &g815(), &c, MIN, &[]);
         assert_eq!(meets(&s, &Want { os: Some("linux".into()), ..Default::default() }).unwrap_err().0, false);
         assert_eq!(meets(&s, &Want { os: Some("windows".into()), ..Default::default() }).unwrap_err().0, true);
@@ -975,8 +1138,18 @@ mod tests {
         assert!(r.waited_ms < 5000, "{}", r.waited_ms);
 
         let observe = |_| e1504g(Reach::Ready);
-        let w = Waiter { observe: &observe, wake: &|| false, check: &|_| Err("check exited 3: t3code not running".into()), cancel: &cancel };
-        let r = wait(&w, &Want { check: Some("pgrep t3code".into()), ..Default::default() }, Duration::from_millis(200), Duration::from_millis(50));
+        let w = Waiter {
+            observe: &observe,
+            wake: &|| false,
+            check: &|_| Err("check exited 3: t3code not running".into()),
+            cancel: &cancel,
+        };
+        let r = wait(
+            &w,
+            &Want { check: Some("pgrep t3code".into()), ..Default::default() },
+            Duration::from_millis(200),
+            Duration::from_millis(50),
+        );
         assert_eq!(r.end, WaitEnd::Deadline("check exited 3: t3code not running".into()));
     }
 
@@ -1001,7 +1174,9 @@ mod tests {
             };
             std::thread::scope(|s| {
                 for _ in 0..8 {
-                    s.spawn(|| assert_eq!(observe_with("e1504g", MIN, &probe).unwrap().latest.unwrap().reach, Reach::Ready));
+                    s.spawn(|| {
+                        assert_eq!(observe_with("e1504g", MIN, &probe).unwrap().latest.unwrap().reach, Reach::Ready)
+                    });
                 }
             });
             assert_eq!(probes.load(Ordering::SeqCst), 1);
@@ -1020,7 +1195,11 @@ mod tests {
             };
             assert!(record("e1504g", ready("a")).unwrap().boot_changed.is_none());
             assert!(record("e1504g", ready("a")).unwrap().boot_changed.is_none());
-            let gone = record("e1504g", observation(paths::now_ms(), vec![mp("linux", "e1504g", Reach::Unreachable, "timed out")])).unwrap();
+            let gone = record(
+                "e1504g",
+                observation(paths::now_ms(), vec![mp("linux", "e1504g", Reach::Unreachable, "timed out")]),
+            )
+            .unwrap();
             assert_eq!(gone.last_ready.as_ref().and_then(|o| o.boot_id.as_deref()), Some("a"));
             let back = record("e1504g", ready("b")).unwrap();
             assert!(back.boot_changed.is_some());

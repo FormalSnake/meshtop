@@ -213,11 +213,7 @@ fn try_flock(file: &File) -> Result<bool> {
         return Ok(true);
     }
     let err = std::io::Error::last_os_error();
-    if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
-        Ok(false)
-    } else {
-        Err(err.into())
-    }
+    if err.raw_os_error() == Some(libc::EWOULDBLOCK) { Ok(false) } else { Err(err.into()) }
 }
 
 /// True when some live process holds the flock on `path`.
@@ -280,10 +276,7 @@ pub fn start(mut spec: Spec, exe: &Path) -> Result<Status> {
     paths::write_json(&d.join("job.json"), &record)?;
     let log = OpenOptions::new().create(true).append(true).open(d.join("log"))?;
     let mut cmd = Command::new(exe);
-    cmd.args(["job", "__supervise", &spec.id])
-        .stdin(Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log);
+    cmd.args(["job", "__supervise", &spec.id]).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
     // A new session: the supervisor survives the ssh connection or terminal
     // that started it, and never receives that terminal's SIGHUP.
     unsafe {
@@ -498,9 +491,10 @@ pub fn status(id: &str) -> Result<Status> {
         _ => None,
     };
     if let Some(a) = &auth
-        && detail.is_none() {
-            detail = Some(format!("needs authorization: {a}"));
-        }
+        && detail.is_none()
+    {
+        detail = Some(format!("needs authorization: {a}"));
+    }
     Ok(Status { id: id.into(), state, record, outcome, delivery, quiet_ms, log_bytes, detail, auth })
 }
 
@@ -646,7 +640,10 @@ mod tests {
     #[test]
     fn exit_before_anyone_waits_is_still_reported() {
         with_state(|| {
-            run(Spec { id: "fast".into(), cmd: sh("echo built; exit 3"), ..Default::default() }).join().unwrap().unwrap();
+            run(Spec { id: "fast".into(), cmd: sh("echo built; exit 3"), ..Default::default() })
+                .join()
+                .unwrap()
+                .unwrap();
             let s = wait("fast", Duration::from_secs(1)).unwrap();
             assert_eq!(s.state, State::Failed);
             assert_eq!(s.outcome.unwrap().code, Some(3));
@@ -657,13 +654,30 @@ mod tests {
     #[test]
     fn refused_authorization_is_named_and_success_never_is() {
         with_state(|| {
-            run(Spec { id: "sudo".into(), cmd: sh("echo building; echo 'sudo: a password is required' >&2; exit 1"), ..Default::default() }).join().unwrap().unwrap();
+            run(Spec {
+                id: "sudo".into(),
+                cmd: sh("echo building; echo 'sudo: a password is required' >&2; exit 1"),
+                ..Default::default()
+            })
+            .join()
+            .unwrap()
+            .unwrap();
             let s = wait("sudo", Duration::from_secs(1)).unwrap();
             assert_eq!(s.state, State::Failed);
             assert_eq!(s.auth.as_deref(), Some("sudo: a password is required"));
-            run(Spec { id: "plain".into(), cmd: sh("echo 'error: linker failed'; exit 1"), ..Default::default() }).join().unwrap().unwrap();
+            run(Spec { id: "plain".into(), cmd: sh("echo 'error: linker failed'; exit 1"), ..Default::default() })
+                .join()
+                .unwrap()
+                .unwrap();
             assert_eq!(wait("plain", Duration::from_secs(1)).unwrap().auth, None);
-            run(Spec { id: "ok".into(), cmd: sh("echo 'Operation not permitted, ignored'; exit 0"), ..Default::default() }).join().unwrap().unwrap();
+            run(Spec {
+                id: "ok".into(),
+                cmd: sh("echo 'Operation not permitted, ignored'; exit 0"),
+                ..Default::default()
+            })
+            .join()
+            .unwrap()
+            .unwrap();
             assert_eq!(wait("ok", Duration::from_secs(1)).unwrap().auth, None);
         })
     }
@@ -674,7 +688,8 @@ mod tests {
             // `a` holds the lock until the test lets it go, however slow the machine.
             let go = paths::state().join("go");
             let hold = format!("while [ ! -e '{}' ]; do sleep 0.05; done", go.display());
-            let first = run(Spec { id: "a".into(), cmd: sh(&hold), locks: vec!["~/repo".into()], ..Default::default() });
+            let first =
+                run(Spec { id: "a".into(), cmd: sh(&hold), locks: vec!["~/repo".into()], ..Default::default() });
             let deadline = Instant::now() + Duration::from_secs(20);
             while status("a").unwrap().state != State::Running && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(10));

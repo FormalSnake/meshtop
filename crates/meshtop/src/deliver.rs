@@ -99,7 +99,13 @@ impl Real {
         host == self.here
     }
 
-    fn remote(&self, host: &str, args: &[&str], stdin: Option<String>, limit: Duration) -> Option<(i32, String, String)> {
+    fn remote(
+        &self,
+        host: &str,
+        args: &[&str],
+        stdin: Option<String>,
+        limit: Duration,
+    ) -> Option<(i32, String, String)> {
         let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
         let r = remote_call(host, &args, stdin, limit).ok()?;
         Some((r.code?, r.stdout, r.stderr))
@@ -134,7 +140,9 @@ impl Ops for Real {
 
     fn pick(&self, role: &str, heavy: bool) -> Result<String, String> {
         let st = hosts::status_all(&self.file, &[], Duration::from_secs(30), Duration::from_secs(8), false);
-        hosts::pick(&st, role, heavy).map(|s| s.name.clone()).map_err(|why| why.iter().map(|(h, w)| format!("{h}: {w}")).collect::<Vec<_>>().join("; "))
+        hosts::pick(&st, role, heavy)
+            .map(|s| s.name.clone())
+            .map_err(|why| why.iter().map(|(h, w)| format!("{h}: {w}")).collect::<Vec<_>>().join("; "))
     }
 
     fn job(&self, host: &str, id: &str) -> Option<JobSeen> {
@@ -161,9 +169,17 @@ impl Ops for Real {
                 local_seen(jobs::wait(id, step))
             } else {
                 let t = step.as_secs().max(1).to_string();
-                self.seen_remote(self.remote(host, &["job", "wait", id, "--timeout", &t, "--json"], None, step + Duration::from_secs(30)))
+                self.seen_remote(self.remote(
+                    host,
+                    &["job", "wait", id, "--timeout", &t, "--json"],
+                    None,
+                    step + Duration::from_secs(30),
+                ))
             };
-            let running = matches!(s, Some(JobSeen::Present { state: jobs::State::Starting | jobs::State::Running, auth: None, .. }));
+            let running = matches!(
+                s,
+                Some(JobSeen::Present { state: jobs::State::Starting | jobs::State::Running, auth: None, .. })
+            );
             if !running || Instant::now() >= end || self.cancelled() {
                 return s;
             }
@@ -180,13 +196,17 @@ impl Ops for Real {
     }
 
     fn target(&self, target: &str, want: &Want, limit: Duration, fresh: bool) -> TargetSeen {
-        let Some(def) = self.file.hosts.get(target) else { return TargetSeen::Blocked(format!("{target} is not in hosts.toml")) };
+        let Some(def) = self.file.hosts.get(target) else {
+            return TargetSeen::Blocked(format!("{target} is not in hosts.toml"));
+        };
         let interval = Duration::from_secs(30);
         let observe = |max_age: Duration| {
-            let c = hosts::observe(target, def, max_age, Duration::from_secs(8)).unwrap_or_else(|_| hosts::cached(target));
+            let c =
+                hosts::observe(target, def, max_age, Duration::from_secs(8)).unwrap_or_else(|_| hosts::cached(target));
             hosts::status_from(target, def, &c, max_age.max(interval), &hosts::holds())
         };
-        let ready = |s: &hosts::HostStatus| TargetSeen::Ready { boot_id: s.boot_id.clone(), hostname: s.hostname.clone() };
+        let ready =
+            |s: &hosts::HostStatus| TargetSeen::Ready { boot_id: s.boot_id.clone(), hostname: s.hostname.clone() };
         if fresh {
             let s = observe(Duration::ZERO);
             return match hosts::meets(&s, want) {
@@ -283,7 +303,23 @@ pub(crate) fn view(i: &Intent, p: &Progress) -> serde_json::Value {
 
 pub fn deliver_cmd(cmd: DeliverCmd) -> Result<i32> {
     match cmd {
-        DeliverCmd::Start { id, target, os, rev, build, build_host, build_role, heavy, build_cwd, install, install_host, install_cwd, expires_hours, owner, json } => {
+        DeliverCmd::Start {
+            id,
+            target,
+            os,
+            rev,
+            build,
+            build_host,
+            build_role,
+            heavy,
+            build_cwd,
+            install,
+            install_host,
+            install_cwd,
+            expires_hours,
+            owner,
+            json,
+        } => {
             jobs::validate_id(&id)?;
             let reg = Registry::open(None)?;
             let file = hosts::load(&reg)?;
@@ -299,7 +335,13 @@ pub fn deliver_cmd(cmd: DeliverCmd) -> Result<i32> {
                 target,
                 os,
                 rev,
-                build: build.map(|c| Step { cmd: sh(c), host: build_host, role: Some(build_role), heavy, cwd: build_cwd }),
+                build: build.map(|c| Step {
+                    cmd: sh(c),
+                    host: build_host,
+                    role: Some(build_role),
+                    heavy,
+                    cwd: build_cwd,
+                }),
                 install: Step { cmd: sh(install), host: install_host, role: None, heavy: false, cwd: install_cwd },
                 owner: owner.unwrap_or_else(|| std::env::var("USER").unwrap_or_default()),
                 created: now,
@@ -310,12 +352,20 @@ pub fn deliver_cmd(cmd: DeliverCmd) -> Result<i32> {
             if !p.phase.finished() {
                 spawn_driver(&id)?;
             }
-            if json { print_json(&view(&intent, &p))? } else { print(&intent, &p) }
+            if json {
+                print_json(&view(&intent, &p))?
+            } else {
+                print(&intent, &p)
+            }
             Ok(0)
         }
         DeliverCmd::Status { id, json } => {
             let (i, p) = deliver::load(&id)?;
-            if json { print_json(&view(&i, &p))? } else { print(&i, &p) }
+            if json {
+                print_json(&view(&i, &p))?
+            } else {
+                print(&i, &p)
+            }
             Ok(deliver::exit_code(p.phase))
         }
         DeliverCmd::Resume { id, retry_install } => {
@@ -340,7 +390,14 @@ pub fn deliver_cmd(cmd: DeliverCmd) -> Result<i32> {
                 print_json(&all.iter().map(|(i, p)| view(i, p)).collect::<Vec<_>>())?;
             } else {
                 for (i, p) in &all {
-                    println!("{:<32} {:<14} {:<8} {:>4}  {}", i.id, format!("{:?}", p.phase).to_lowercase(), i.target, ago(p.updated), p.detail);
+                    println!(
+                        "{:<32} {:<14} {:<8} {:>4}  {}",
+                        i.id,
+                        format!("{:?}", p.phase).to_lowercase(),
+                        i.target,
+                        ago(p.updated),
+                        p.detail
+                    );
                 }
             }
             Ok(0)

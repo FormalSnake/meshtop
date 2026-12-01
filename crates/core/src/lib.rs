@@ -1,5 +1,6 @@
 pub mod collect;
 pub mod config;
+pub mod deliver;
 pub mod hosts;
 pub mod jobs;
 pub mod memory;
@@ -12,5 +13,4 @@ pub mod source;
 pub mod topo;
 pub mod usage;
 pub mod users;
-pub mod deliver;
 pub mod worktrees;
