@@ -375,6 +375,12 @@ fn wait_gone(pids: &[(u32, u64)], limit: Duration) -> bool {
     pids.iter().all(gone)
 }
 
+/// Whether an identity read names the process `ident` does. A failed read is
+/// an error: whether it is still there is unknown.
+fn same(read: std::io::Result<Option<u64>>, ident: u64) -> Result<bool> {
+    Ok(read.context("reading the process identity")? == Some(ident))
+}
+
 /// SIGTERM, then SIGKILL to whatever is left after `limit`. Each process is
 /// a pid with its `procs::ident`, re-checked right before every signal, so a
 /// pid reused during the wait is never hit.
@@ -408,7 +414,7 @@ pub fn terminate(pids: &[(u32, u64)], limit: Duration) -> Result<String> {
 /// Quit does, so it can save or refuse. `force` makes it a force quit. A
 /// process that is no registered app gets SIGTERM (SIGKILL with `force`).
 pub fn quit_app(pid: u32, ident: u64, force: bool) -> Result<String> {
-    if gone(&(pid, ident)) {
+    if !same(crate::procs::ident(pid), ident)? {
         return Ok("already gone".into());
     }
     let script = format!(
@@ -519,6 +525,14 @@ mod tests {
         assert_eq!(l.window_title(), Some("Untitled 2"));
         assert!(l.expired(1000));
         assert!(!l.expired(999));
+    }
+
+    #[test]
+    fn an_unreadable_identity_is_neither_the_process_nor_gone() {
+        assert!(same(Ok(Some(7)), 7).unwrap());
+        assert!(!same(Ok(Some(8)), 7).unwrap());
+        assert!(!same(Ok(None), 7).unwrap());
+        assert!(same(Err(std::io::Error::from_raw_os_error(libc::EPERM)), 7).is_err());
     }
 
     #[test]

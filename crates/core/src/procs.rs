@@ -153,7 +153,17 @@ pub fn info(pid: u32) -> std::io::Result<Option<Info>> {
         return if n <= 0 && e.raw_os_error() == Some(libc::ESRCH) { Ok(None) } else { Err(e) };
     }
     let tty = (b.e_tdev != u32::MAX).then(|| {
-        let name = unsafe { libc::devname(b.e_tdev as libc::dev_t, libc::S_IFCHR) };
+        // devname's buffer is shared by every thread; serve answers `who` on several.
+        unsafe extern "C" {
+            fn devname_r(
+                dev: libc::dev_t,
+                kind: libc::mode_t,
+                buf: *mut libc::c_char,
+                len: libc::c_int,
+            ) -> *mut libc::c_char;
+        }
+        let mut buf = [0 as libc::c_char; 64];
+        let name = unsafe { devname_r(b.e_tdev as libc::dev_t, libc::S_IFCHR, buf.as_mut_ptr(), buf.len() as i32) };
         if name.is_null() { String::new() } else { unsafe { std::ffi::CStr::from_ptr(name) }.to_string_lossy().into() }
     });
     Ok(Some(Info {
@@ -279,6 +289,20 @@ mod tests {
         assert_eq!(me.ppid, std::os::unix::process::parent_id());
         assert_eq!(me.uid, crate::users::uid());
         assert!(info(u32::MAX >> 1).unwrap().is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn kernel_terminal_names_match_ps() {
+        let out = Command::new("ps").args(["axww", "-o", "pid=,tty="]).output().unwrap();
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let mut it = line.split_whitespace();
+            let (Some(pid), Some(tty)) = (it.next().and_then(|p| p.parse().ok()), it.next()) else { continue };
+            if let Ok(Some(i)) = info(pid) {
+                let ps_tty = (!tty.starts_with('?') && tty != "-").then_some(tty);
+                assert_eq!(i.tty.as_deref(), ps_tty, "pid {pid}");
+            }
+        }
     }
 
     #[test]
