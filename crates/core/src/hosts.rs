@@ -71,11 +71,34 @@ pub struct Hold {
     pub user: Option<crate::users::User>,
 }
 
-fn holds_path() -> std::path::PathBuf {
-    paths::machine().join("holds.json")
+/// This account's holds: `holds/<uid>.json`, shared or in its own state.
+fn holds_path() -> PathBuf {
+    paths::machine("holds").join(format!("{}.json", crate::users::uid()))
 }
 
+/// Every account's current holds. A file counts only for the account that
+/// owns it, and names the account by that owner, never by its content.
 pub fn holds() -> Vec<Hold> {
+    use std::os::unix::fs::MetadataExt;
+    let now = paths::now_ms();
+    std::fs::read_dir(paths::machine("holds"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let uid: u32 = e.file_name().to_str()?.strip_suffix(".json")?.parse().ok()?;
+            let m = std::fs::symlink_metadata(e.path()).ok()?;
+            (m.is_file() && m.uid() == uid).then_some(())?;
+            let user = crate::users::by_uid(uid).map(|a| a.user);
+            let hs = paths::read_json::<Vec<Hold>>(&e.path())?;
+            Some(hs.into_iter().map(move |h| Hold { user: user.clone(), ..h }))
+        })
+        .flatten()
+        .filter(|h| h.until.is_none_or(|u| u > now))
+        .collect()
+}
+
+fn own_holds() -> Vec<Hold> {
     let now = paths::now_ms();
     paths::read_json::<Vec<Hold>>(&holds_path())
         .unwrap_or_default()
@@ -85,7 +108,7 @@ pub fn holds() -> Vec<Hold> {
 }
 
 pub fn hold(host: &str, reason: &str, hours: Option<f64>) -> Result<()> {
-    let mut all = holds();
+    let mut all = own_holds();
     all.retain(|h| h.host != host);
     let now = paths::now_ms();
     all.push(Hold {
@@ -98,8 +121,9 @@ pub fn hold(host: &str, reason: &str, hours: Option<f64>) -> Result<()> {
     paths::write_json(&holds_path(), &all)
 }
 
+/// Releases this account's hold on `host`.
 pub fn release(host: &str) -> Result<bool> {
-    let mut all = holds();
+    let mut all = own_holds();
     let before = all.len();
     all.retain(|h| h.host != host);
     paths::write_json(&holds_path(), &all)?;
@@ -538,7 +562,7 @@ pub fn observation(at: u64, modes: Vec<ModeProbe>) -> Observation {
 }
 
 fn cache_dir() -> PathBuf {
-    paths::machine().join("hosts")
+    paths::state().join("hosts")
 }
 
 pub fn cached(name: &str) -> Cached {
@@ -575,7 +599,7 @@ pub fn observe_with(name: &str, max_age: Duration, probe: &dyn Fn() -> Observati
         return Ok(c);
     }
     // Held at most one probe long, which is bounded by its own deadline.
-    let _lock = paths::flock(&paths::machine().join(format!("locks/host-{name}.lock")), true)
+    let _lock = paths::flock(&cache_dir().join(format!("{name}.lock")), true)
         .context("locking the host cache")?
         .context("lock not taken")?;
     let c = cached(name);

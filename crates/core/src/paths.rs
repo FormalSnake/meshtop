@@ -37,56 +37,88 @@ const SHARED_DEFAULT: &str = "/Library/Application Support/meshtop";
 #[cfg(not(target_os = "macos"))]
 const SHARED_DEFAULT: &str = "/var/lib/meshtop";
 
-/// The dir every account on this machine shares for resource locks, holds,
-/// the host probe cache and the job index: `$MESHTOP_SHARED` (set but empty
-/// turns sharing off), else the platform default when an admin created it.
+/// Sticky subdirs of the shared dir, the only ones accounts write into.
+pub const SHARED_DIRS: &[&str] = &["locks", "jobs", "holds"];
+
+/// The uid that must own the shared dir and its subdirs.
+#[cfg(not(test))]
+fn trusted_uid() -> u32 {
+    0
+}
+#[cfg(test)]
+fn trusted_uid() -> u32 {
+    crate::users::uid()
+}
+
+/// Why `dir` cannot be trusted as the shared dir, if it cannot. The top dir
+/// must be the admin's and writable by nobody else; each of `SHARED_DIRS`
+/// the admin's and sticky, so an account can replace only its own files.
+fn untrusted(dir: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let check = |p: &Path, sticky: bool| -> Option<String> {
+        let m = match std::fs::symlink_metadata(p) {
+            Ok(m) => m,
+            Err(e) => return Some(format!("{}: {e}", p.display())),
+        };
+        if !m.is_dir() || m.uid() != trusted_uid() {
+            return Some(format!("{} is not a dir owned by root", p.display()));
+        }
+        if sticky && m.mode() & 0o1000 == 0 {
+            return Some(format!("{} is not sticky", p.display()));
+        }
+        if !sticky && m.mode() & 0o022 != 0 {
+            return Some(format!("{} is group or world writable", p.display()));
+        }
+        None
+    };
+    check(dir, false).or_else(|| SHARED_DIRS.iter().find_map(|d| check(&dir.join(d), true)))
+}
+
+/// The dir every account on this machine shares for resource locks, holds
+/// and the job index: `$MESHTOP_SHARED` (set but empty turns sharing off),
+/// else the platform default when an admin created it. Checked on every
+/// call; one that fails the check is warned about once and not used.
 /// `None` keeps all of that per account, as on a single-user host.
 pub fn shared() -> Option<PathBuf> {
-    match std::env::var_os("MESHTOP_SHARED") {
-        Some(v) if v.is_empty() => None,
-        Some(v) => Some(PathBuf::from(v)),
-        None => Some(PathBuf::from(SHARED_DEFAULT)).filter(|p| p.is_dir()),
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    let dir = match std::env::var_os("MESHTOP_SHARED") {
+        Some(v) if v.is_empty() => return None,
+        Some(v) => PathBuf::from(v),
+        None if Path::new(SHARED_DEFAULT).exists() => PathBuf::from(SHARED_DEFAULT),
+        None => return None,
+    };
+    match untrusted(&dir) {
+        None => Some(dir),
+        Some(why) => {
+            WARNED.call_once(|| eprintln!("meshtop: not sharing state through {}: {why}", dir.display()));
+            None
+        }
     }
 }
 
-/// Where machine-wide state lives: the shared dir, else this account's state.
-pub fn machine() -> PathBuf {
-    shared().unwrap_or_else(state)
+/// `sub` of the shared dir, else of this account's state.
+pub fn machine(sub: &str) -> PathBuf {
+    shared().unwrap_or_else(state).join(sub)
 }
 
 fn in_shared(path: &Path) -> bool {
     shared().is_some_and(|s| path.starts_with(s))
 }
 
-/// Opens other accounts in the group up to a dir this account made in the
-/// shared dir. umask strips the group write bit at creation, so this runs
-/// after it. Someone else's dir, or a symlink, is left as it is.
-fn share(path: &Path, mode: u32) {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    if in_shared(path)
-        && let Ok(m) = std::fs::symlink_metadata(path)
-        && m.is_dir()
-        && m.uid() == crate::users::uid()
-        && m.mode() & 0o7777 != mode
-    {
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
-    }
-}
-
-/// The same for a file this account opened, through its descriptor.
+/// Files this account creates in the shared dir are readable by every
+/// account and writable by none but it.
 fn share_file(path: &Path, f: &std::fs::File) {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     if in_shared(path)
         && let Ok(m) = f.metadata()
         && m.uid() == crate::users::uid()
-        && m.mode() & 0o777 != 0o664
+        && m.mode() & 0o777 != 0o644
     {
-        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o664));
+        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o644));
     }
 }
 
-/// Opens a file without following a symlink at its path, which another
-/// account in the group could have planted there.
+/// Opens a file without following a symlink at its path.
 fn open_nofollow(path: &Path, o: &mut std::fs::OpenOptions) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     let f = o.custom_flags(libc::O_NOFOLLOW).open(path)?;
@@ -96,37 +128,22 @@ fn open_nofollow(path: &Path, o: &mut std::fs::OpenOptions) -> std::io::Result<s
     Ok(f)
 }
 
-/// `create_dir_all`, with every dir it makes under the shared dir group
-/// writable and setgid, so files inside keep the shared group. `locks` and
-/// `jobs` are sticky too: only the account that made a lock file or index
-/// entry (or root) can unlink or replace it while another account holds it.
-pub fn create_dir_all(dir: &Path) -> std::io::Result<()> {
-    if dir.is_dir() {
-        return Ok(());
-    }
-    if let Some(parent) = dir.parent() {
-        create_dir_all(parent)?;
-    }
-    match std::fs::create_dir(dir) {
-        Ok(()) => {
-            let sticky = dir.file_name().is_some_and(|n| n == "locks" || n == "jobs");
-            share(dir, if sticky { 0o3775 } else { 0o2775 });
-            Ok(())
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        Err(e) => Err(e),
-    }
-}
-
-/// A lock file, created if missing, that every account in the shared group
-/// can open for writing.
+/// A lock file, created if missing. Another account's lock file is opened
+/// read-only, which is all flock needs.
 pub fn open_lock(path: &Path) -> std::io::Result<std::fs::File> {
     if let Some(d) = path.parent() {
-        create_dir_all(d)?;
+        std::fs::create_dir_all(d)?;
     }
-    let f = open_nofollow(path, std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true))?;
-    share_file(path, &f);
-    Ok(f)
+    match open_nofollow(path, std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)) {
+        Ok(f) => {
+            share_file(path, &f);
+            Ok(f)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            open_nofollow(path, std::fs::OpenOptions::new().read(true))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Takes the exclusive flock on the lock file at `path`, waiting for it with
@@ -153,25 +170,16 @@ pub fn flock(path: &Path, block: bool) -> std::io::Result<Option<std::fs::File>>
     }
 }
 
-/// Overwrites a small file in place, for a file in a sticky shared dir that
-/// another account created and this one may write but not replace.
-pub fn write_in_place(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut f = open_nofollow(path, std::fs::OpenOptions::new().create(true).truncate(true).write(true))?;
-    share_file(path, &f);
-    f.write_all(data)
-}
-
 /// Writes through a temp file and rename, so a reader never sees half a file
 /// and a crash leaves either the old or the new content.
 pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     if let Some(dir) = path.parent() {
-        create_dir_all(dir)?;
+        std::fs::create_dir_all(dir)?;
     }
     let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    // A leftover from a crash, or something planted: unlinking never
-    // follows a symlink, and create_new refuses whatever is there after.
+    // A leftover from a crash: unlinking never follows a symlink, and
+    // create_new refuses whatever is there after.
     let _ = std::fs::remove_file(&tmp);
     let mut f = open_nofollow(&tmp, std::fs::OpenOptions::new().write(true).create_new(true))?;
     share_file(&tmp, &f);
@@ -202,30 +210,40 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    fn chmod(p: &Path, m: u32) {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+    }
+
     #[test]
-    fn shared_locks_are_sticky_and_never_followed_through_a_symlink() {
+    fn shared_dir_is_used_only_when_locked_down() {
         let _g = TEST_ENV.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("meshtop-paths-{}-{}", std::process::id(), now_ms()));
-        let shared = dir.join("shared");
-        unsafe { std::env::set_var("MESHTOP_SHARED", &shared) };
-        let victim = dir.join("victim");
-        create_dir_all(&shared.join("locks")).unwrap();
-        std::fs::write(&victim, "private").unwrap();
+        let sd = dir.join("shared");
+        for d in SHARED_DIRS {
+            std::fs::create_dir_all(sd.join(d)).unwrap();
+            chmod(&sd.join(d), 0o1777);
+        }
+        chmod(&sd, 0o755);
+        unsafe { std::env::set_var("MESHTOP_SHARED", &sd) };
+        assert_eq!(shared(), Some(sd.clone()));
+
+        // Written by this account: readable by all, writable by it alone.
+        write_atomic(&sd.join("jobs/x.json"), b"{}").unwrap();
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
-        assert_eq!(mode(&shared.join("locks")), 0o3775);
+        assert_eq!(mode(&sd.join("jobs/x.json")), 0o644);
+        let victim = dir.join("victim");
+        std::fs::write(&victim, "private").unwrap();
+        std::os::unix::fs::symlink(&victim, sd.join("locks/x.lock")).unwrap();
+        assert!(flock(&sd.join("locks/x.lock"), false).is_err());
 
-        let planted = shared.join("locks/x.lock");
-        std::os::unix::fs::symlink(&victim, &planted).unwrap();
-        assert!(open_lock(&planted).is_err());
-        assert!(flock(&planted, false).is_err());
-        let held = flock(&shared.join("locks/y.lock"), false).unwrap().unwrap();
-        assert!(flock(&shared.join("locks/y.lock"), false).unwrap().is_none());
-        drop(held);
-
-        let target = shared.join("locks/z.owner");
-        std::os::unix::fs::symlink(&victim, target.with_extension(format!("tmp.{}", std::process::id()))).unwrap();
-        write_atomic(&target, b"mine").unwrap();
-        assert!(write_in_place(&planted, b"x").is_err());
+        chmod(&sd.join("locks"), 0o777);
+        assert_eq!(shared(), None, "locks/ not sticky");
+        chmod(&sd.join("locks"), 0o1777);
+        chmod(&sd, 0o775);
+        assert_eq!(shared(), None, "top dir group writable");
+        chmod(&sd, 0o755);
+        std::fs::remove_dir(sd.join("holds")).unwrap();
+        assert_eq!(shared(), None, "holds/ missing");
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "private");
         unsafe { std::env::remove_var("MESHTOP_SHARED") };
         std::fs::remove_dir_all(&dir).unwrap();
