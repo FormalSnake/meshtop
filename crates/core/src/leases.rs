@@ -318,12 +318,14 @@ pub fn parse_lsappinfo(text: &str) -> Vec<(u32, String)> {
 /// Tab ids and URLs of a running Chromium-family browser. Never launches it.
 pub fn tabs(app: &str) -> Result<Vec<(String, String)>> {
     let script = format!(
+        // The separator is set outside the tell: inside it `tab` is the browser's class.
         "if application {a} is running then\n\
          set out to \"\"\n\
+         set sep to ASCII character 9\n\
          tell application {a}\n\
          repeat with w in windows\n\
          repeat with t in tabs of w\n\
-         set out to out & (id of t as text) & tab & (URL of t) & linefeed\n\
+         set out to out & (id of t as text) & sep & (URL of t) & linefeed\n\
          end repeat\n\
          end repeat\n\
          end tell\n\
