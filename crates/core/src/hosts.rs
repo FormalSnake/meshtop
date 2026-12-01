@@ -827,7 +827,11 @@ pub fn wait(w: &Waiter, want: &Want, timeout: Duration, interval: Duration) -> W
         let why = match meets(&s, want) {
             Ok(()) => match want.check.as_ref().map(|_| (w.check)(&s)) {
                 None | Some(Ok(())) => {
-                    return WaitResult { end: WaitEnd::Ready, status: s, waited_ms: start.elapsed().as_millis() as u64 };
+                    return WaitResult {
+                        end: WaitEnd::Ready,
+                        status: s,
+                        waited_ms: start.elapsed().as_millis() as u64,
+                    };
                 }
                 Some(Err(e)) => e,
             },
@@ -1120,8 +1124,8 @@ mod tests {
             ],
         );
         let s = status_from("g815", &g815(), &c, MIN, &[]);
-        assert_eq!(meets(&s, &Want { os: Some("linux".into()), ..Default::default() }).unwrap_err().0, false);
-        assert_eq!(meets(&s, &Want { os: Some("windows".into()), ..Default::default() }).unwrap_err().0, true);
+        assert!(!meets(&s, &Want { os: Some("linux".into()), ..Default::default() }).unwrap_err().0);
+        assert!(meets(&s, &Want { os: Some("windows".into()), ..Default::default() }).unwrap_err().0);
     }
 
     #[test]

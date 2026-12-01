@@ -91,8 +91,7 @@ pub fn people() -> Vec<Account> {
     let mut out = Vec::new();
     unsafe {
         libc::setpwent();
-        loop {
-            let Some(a) = account(libc::getpwent()) else { break };
+        while let Some(a) = account(libc::getpwent()) {
             let login = !a.shell.ends_with("false") && !a.shell.ends_with("nologin");
             if a.user.uid >= FIRST_UID && a.user.uid < 60000 && login && !a.user.name.starts_with('_') {
                 out.push(a);

@@ -548,7 +548,7 @@ mod tests {
         std::fs::write(wt.join("secret/target/x"), "").unwrap();
         std::fs::write(wt.join("secret/.env"), "TOKEN=1\n").unwrap();
 
-        let all = inventory(&[root.clone()], &cx());
+        let all = inventory(std::slice::from_ref(&root), &cx());
         assert_eq!(find(&all, "squashed").verdict, Verdict::Removable, "{:?}", find(&all, "squashed").reasons);
         assert_eq!(find(&all, "unmerged").verdict, Verdict::Keep);
         assert_eq!(find(&all, "dirty").verdict, Verdict::Keep);
@@ -578,7 +578,7 @@ mod tests {
         sh(&repo, &["worktree", "add", "-q", "-b", "busy", root.join("repo-wt/busy").to_str().unwrap()]);
         let mut c = cx();
         c.cwds.push((root.join("repo-wt/busy"), "cargo (1)".into()));
-        let all = inventory(&[root.clone()], &c);
+        let all = inventory(std::slice::from_ref(&root), &c);
         assert_eq!(find(&all, "claimed").verdict, Verdict::Keep);
         assert_eq!(find(&all, "busy").verdict, Verdict::Keep);
         assert!(add(&repo, "noreason", "noreason", None, Marker::default()).is_err());
