@@ -226,7 +226,10 @@ sudo chmod 2775 "/Library/Application Support/meshtop"
 
 meshtop uses it as soon as it exists. `MESHTOP_SHARED=/some/dir` picks
 another one, and `MESHTOP_SHARED=` (set, empty) turns sharing off. Inside it,
-dirs are made group writable and setgid, files group writable:
+dirs are made group writable and setgid, files group writable. `locks/` and
+`jobs/` are also sticky, so only the account that made a lock file or index
+entry can replace it, and nothing in the shared dir is opened through a
+symlink:
 
 | In the shared dir | Stays per account |
 |---|---|
@@ -235,11 +238,17 @@ dirs are made group writable and setgid, files group writable:
 | the host probe cache, so the machine probes once for everyone | skills, memory views, deliveries |
 | the job index: each job published as `jobs/<uid>.<id>.json` with a lock beside it | leases, the reaper's own state |
 
-Every account lists every job, with its owner and state; a running job is
+An index entry holds status only (id, owner label, account, pids, times,
+outcome); the command, its environment, cwd, locks and notify URL stay in the
+account's own `job.json`. An entry counts only when the file's owner is the
+account its name and record give. Every account lists every job, with its
+owner and state; a running job is
 told apart from a lost one by the lock beside its index entry, which the
 supervisor holds. A job's log stays in its account's state dir, readable by
 others only if that account's permissions allow it. `job cancel` on another
-account's job is refused unless run as root.
+account's job is refused unless run as root, which runs the cancel as that
+account against its own `job.json`, and signals the job only while its pid
+still has the start time recorded at spawn.
 
 ### `meshtop who`
 
@@ -284,7 +293,7 @@ would forget: job e1504g-untangle bash -c ... | ana: ana@macbook | lost 19d ago,
 
 | Class | Found by | `--apply` does |
 |---|---|---|
-| orphan | a process reparented to launchd (or init) whose process group leader is gone and that carries an agent's mark: `CLAUDE_PID`/`T3CODE_THREAD_ID`/`CLAUDECODE` in its environment, an MCP server command line (`npm exec`, `npx`, `bunx`, `uvx`, `node`... with `mcp`), a headless Chromium on a temp profile or a Playwright driver, or a working directory in an agent dir (`~/.t3/scratch`, `~/.t3/worktrees`, `~/.claude/worktrees`, `/tmp/claude-<uid>`) | TERM to it and its descendants, KILL to what is left after 10s |
+| orphan | a process reparented to launchd (or init) whose process group leader is gone and whose environment names the agent session that started it (`CLAUDE_PID`, `T3CODE_THREAD_ID`), now over. An agent-shaped process without that (an MCP server command line, a headless Chromium on a temp profile, a Playwright driver, a cwd in an agent dir) is reported only | TERM to it and its descendants that pass the same checks, KILL to what is left after 10s |
 | worktree | `worktrees list` rules: clean, integrated, idle `--min-idle-hours` (24), no process inside, owner gone; a T3 thread settled or archived past the grace period stops counting as an owner | `git worktree remove` after a fresh re-check, never forced, branch kept |
 | lease | a lease whose ttl passed, or whose owner (T3 thread, else pid) has been gone for the grace period | quit the app or close the window, close the tab, shut down the simulator, TERM then KILL the process |
 | leftover | an app an orphaned agent process started directly, a window app launched during a run of a T3 thread that is now over, a booted simulator with no Simulator.app and no process naming it | nothing, unless `--include-unleased`: quit, or `simctl shutdown` |
@@ -312,16 +321,21 @@ runs). That is why it reports by default.
   working, waiting on a person, or done but not settled;
 - a process whose owner cannot be read (its thread is not in this account's
   T3 state, or the state is unreadable): reported, kept;
-- a process with no agent mark, however old;
+- a process whose environment names no agent session, however agent-like
+  its command line, and any descendant that is itself protected (another
+  account's, a live session's, a group leader, on a live terminal);
 - a launchd job or systemd user unit, a process group or session leader
   (daemons, `tmux new -d`, `setsid`), a process on a terminal that has a live
   shell, and the supervisor and command of a running `meshtop job`;
 - `reap` itself and its ancestors;
 - a worktree with changes, untracked files, ignored files that are not build
-  output, commits not in its base, a process inside, or a live owner: it is
-  only ever reported;
-- a pid that was reused between the scan and the action: every pid is checked
-  against its start time again right before the signal.
+  output, commits not in its base, a detached HEAD no branch or tag contains,
+  a process inside, or a live owner, or any worktree while T3 state cannot be
+  read: it is only ever reported. Owners and working directories are read
+  again right before removal;
+- a pid that was reused between the scan and the action, or during the wait
+  between TERM and KILL: every pid is pinned to its start time to the
+  microsecond and checked again right before each signal.
 
 A dry run writes only observations: the first-seen times and when a lease's
 owner was first seen gone.
@@ -331,7 +345,7 @@ account (uid in the login range, a login shell), as that account (`launchctl
 asuser <uid> sudo -u <name> -H meshtop reap --json ...`, `sudo -u` on Linux),
 so each run reads that account's processes, T3 state, leases and worktrees
 and acts with its rights, inside its GUI session where windows and tabs live.
-`--user NAME` limits it to one account. A recommended LaunchDaemon, every 15
+`--user NAME` limits it to one account (never root). A recommended LaunchDaemon, every 15
 minutes, leftovers left to people:
 
 ```xml
@@ -382,10 +396,12 @@ thread id or a pid. With a thread, the thread decides: T3 runs a new agent
 process per turn, so the lease holds while the thread is live and goes once it
 is settled or archived for the grace period. With only a pid, it goes once
 that process has been gone for the grace period. `--ttl` closes it then
-regardless. `lease run` takes only what the command opened: an app that was
-already running, a tab that already existed, a simulator already booted are
-not leased, and a simulator lease made with `lease add` is only shut down
-with `--booted`. A window is closed politely: the app is asked to quit (it
+regardless. `lease run` takes only what the command opened and names: the
+app after `open -a` or a `.app` path, a new tab with the URL it passes, a
+simulator whose udid it passes. Something that appeared meanwhile without
+being named (or two matches) is listed and not leased, since a person or
+another agent may have opened it. A simulator lease made with `lease add` is
+only shut down with `--booted`. A window is closed politely: the app is asked to quit (it
 may refuse over unsaved work; `reap --force` force quits), a `<pid>:<title>`
 lease presses that window's close button. Tabs are matched by id or URL in
 any Chromium-family browser's AppleScript dictionary.
