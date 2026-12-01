@@ -238,7 +238,7 @@ the sticky bit stops anyone but their owner (or root) replacing them:
 | In the shared dir | Stays per account |
 |---|---|
 | resource locks (`job start --lock`): one account's lock stops the other's job | `serve-token` and every other secret |
-| holds (`hosts hold`), one file per account; an account releases only its own | job logs, `job.json`, notifications |
+| holds (`hosts hold`), one file per account under `holds/` (per account they stay in `holds.json`); an account releases only its own | job logs, `job.json`, notifications |
 | the job index: each job published as `jobs/<uid>.<id>.json` with a lock beside it | the host probe cache, leases, the reaper's own state |
 
 An index entry holds status only (id, owner label, pids, times, and the
@@ -300,7 +300,7 @@ would forget: job e1504g-untangle bash -c ... | ana: ana@macbook | lost 19d ago,
 | Class | Found by | `--apply` does |
 |---|---|---|
 | orphan | a process reparented to launchd (or init) whose process group leader is gone and whose environment names the agent session that started it (`CLAUDE_PID`, `T3CODE_THREAD_ID`), now over. An agent-shaped process without that (an MCP server command line, a headless Chromium on a temp profile, a Playwright driver, a cwd in an agent dir) is reported only | TERM to it and to each descendant whose own environment names a finished session, or names none and started after its parent; a descendant with an unknown session, an unreadable environment or an earlier start is left out with its subtree. KILL to what is left after 10s |
-| worktree | `worktrees list` rules: clean, integrated, idle `--min-idle-hours` (24), no process inside, owner gone; a T3 thread settled or archived past the grace period stops counting as an owner | `git worktree remove` after a fresh re-check, never forced, branch kept |
+| worktree | `worktrees list` rules: clean, integrated, idle `--min-idle-hours` (24), no process inside, owner gone; a T3 thread settled or archived past the grace period stops counting as an owner | `git worktree remove <path>` after a fresh re-check, for a missing checkout too, never forced, never a repo-wide prune, branch kept |
 | lease | a lease whose ttl passed, or whose owner (T3 thread, else pid) has been gone for the grace period | quit the app or close the window, close the tab, shut down the simulator, TERM then KILL the process |
 | leftover | an app an orphaned agent process started directly, a window app launched during a run of a T3 thread that is now over, a booted simulator with no Simulator.app and no process naming it | nothing, unless `--include-unleased`: quit, or `simctl shutdown` |
 | job | this account's lost jobs older than `--job-ttl` (7d) | delete the job's dir |
@@ -341,9 +341,12 @@ runs). That is why it reports by default.
   again right before removal;
 - a pid that was reused between the scan (or the lease) and the action, or
   during the wait between TERM and KILL: every pid carries its start time to
-  the microsecond from discovery or lease creation, compared exactly right
-  before each signal. A signal refused for any reason but the process being
-  gone keeps the lease and is reported;
+  the microsecond, read from the kernel in the same read as its parent,
+  group, account and terminal, at discovery or lease creation, and compared
+  exactly right before each signal. A process whose kernel info or
+  environment cannot be read is reported, never signalled. Only a pid that
+  is absent or now names another process counts as gone; an unreadable one
+  or a refused signal keeps the lease and is reported;
 - the registration of a missing worktree whose detached HEAD no branch or
   tag contains.
 
