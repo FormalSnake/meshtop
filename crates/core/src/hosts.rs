@@ -5,7 +5,6 @@
 //! host is probed once per freshness window however many agents ask.
 
 use std::collections::BTreeMap;
-use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -575,11 +574,10 @@ pub fn observe_with(name: &str, max_age: Duration, probe: &dyn Fn() -> Observati
     if fresh(&c) {
         return Ok(c);
     }
-    let lock = paths::open_lock(&cache_dir().join(format!("{name}.lock")))?;
     // Held at most one probe long, which is bounded by its own deadline.
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(std::io::Error::last_os_error()).context("locking the host cache");
-    }
+    let _lock = paths::flock(&paths::machine().join(format!("locks/host-{name}.lock")), true)
+        .context("locking the host cache")?
+        .context("lock not taken")?;
     let c = cached(name);
     if fresh(&c) {
         return Ok(c);

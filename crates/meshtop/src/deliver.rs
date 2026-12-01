@@ -256,11 +256,12 @@ fn driver_id(id: &str) -> String {
     format!("{id}-drive-{}", paths::now_ms())
 }
 
-/// The driver job for this delivery that is still running. Found by id
-/// prefix rather than recorded, so nothing races the driver's own saves.
+/// This account's driver job for this delivery that is still running. Found
+/// by id prefix rather than recorded, so nothing races the driver's own
+/// saves; another account's delivery may share the id.
 pub(crate) fn running_driver(id: &str) -> Option<jobs::Status> {
     let prefix = format!("{id}-drive-");
-    jobs::list().into_iter().find(|s| s.id.starts_with(&prefix) && !s.finished())
+    jobs::list_own().into_iter().find(|s| s.id.starts_with(&prefix) && !s.finished())
 }
 
 /// Starts a driver job unless one is already running for this delivery. The

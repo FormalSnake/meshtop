@@ -93,6 +93,9 @@ pub struct Record {
     pub boot: u64,
     pub supervisor_pid: Option<u32>,
     pub pid: Option<u32>,
+    /// `procs::ident` of `pid`, so cancel never signals a reused pid.
+    #[serde(default)]
+    pub pid_ident: Option<u64>,
     pub started: Option<u64>,
     /// The account that started it; absent in jobs from before accounts
     /// were recorded.
@@ -178,12 +181,25 @@ fn index_file(uid: u32, id: &str, ext: &str) -> Option<PathBuf> {
 }
 
 /// Mirrors this account's job into the shared index, when there is one.
-/// Best effort: the job itself never depends on it.
+/// Best effort: the job itself never depends on it. Only status fields are
+/// published: the command, its environment, cwd, locks and notify URL can
+/// carry secrets and stay in the account's own state.
 fn publish(record: &Record, outcome: Option<&Outcome>) {
     let id = &record.spec.id;
     let Some(path) = index_file(crate::users::uid(), id, "json") else { return };
+    let public = Record {
+        spec: Spec { id: id.clone(), owner: record.spec.owner.clone(), ..Default::default() },
+        host: record.host.clone(),
+        created: record.created,
+        boot: record.boot,
+        supervisor_pid: record.supervisor_pid,
+        pid: record.pid,
+        pid_ident: record.pid_ident,
+        started: record.started,
+        user: record.user.clone(),
+    };
     let entry = IndexEntry {
-        record: record.clone(),
+        record: public,
         dir: dir(id),
         outcome: outcome.cloned(),
         cancelled: dir(id).join("cancelled").exists(),
@@ -191,19 +207,26 @@ fn publish(record: &Record, outcome: Option<&Outcome>) {
     let _ = paths::write_json(&path, &entry);
 }
 
-/// Jobs other accounts published to the shared index.
+/// Jobs other accounts published to the shared index. The dir is group
+/// writable, so an entry counts only when the account that owns the file is
+/// the one its name and record give.
 pub fn foreign() -> Vec<IndexEntry> {
+    use std::os::unix::fs::MetadataExt;
     let Some(d) = paths::shared().map(|s| s.join("jobs")) else { return vec![] };
-    let me = format!("{}.", crate::users::uid());
+    let me = crate::users::uid();
     std::fs::read_dir(d)
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|e| {
+        .filter_map(|e| {
             let n = e.file_name().to_string_lossy().to_string();
-            n.ends_with(".json") && !n.starts_with(&me)
+            let uid: u32 = n.strip_suffix(".json")?.split_once('.')?.0.parse().ok()?;
+            let m = std::fs::symlink_metadata(e.path()).ok()?;
+            if uid == me || !m.is_file() || m.uid() != uid {
+                return None;
+            }
+            paths::read_json::<IndexEntry>(&e.path()).filter(|x| x.record.user.as_ref().is_some_and(|u| u.uid == uid))
         })
-        .filter_map(|e| paths::read_json::<IndexEntry>(&e.path()))
         .collect()
 }
 
@@ -265,8 +288,8 @@ pub fn new_id(cmd: &[String]) -> String {
     format!("{}-{ts}-{:04x}", if word.is_empty() { "job" } else { &word }, std::process::id() & 0xffff)
 }
 
-fn open_lock(path: &Path) -> Result<File> {
-    paths::open_lock(path).with_context(|| format!("opening {}", path.display()))
+fn take_lock(path: &Path) -> Result<Option<File>> {
+    paths::flock(path, false).with_context(|| format!("locking {}", path.display()))
 }
 
 /// Non-blocking exclusive flock. `Ok(false)` when someone else holds it.
@@ -334,6 +357,7 @@ pub fn start(mut spec: Spec, exe: &Path) -> Result<Status> {
         boot: boot_time(),
         supervisor_pid: None,
         pid: None,
+        pid_ident: None,
         started: None,
         user: Some(crate::users::current()),
     };
@@ -374,20 +398,13 @@ pub fn start(mut spec: Spec, exe: &Path) -> Result<Status> {
 pub fn supervise(id: &str) -> Result<()> {
     validate_id(id)?;
     let d = dir(id);
-    let lock = open_lock(&d.join("lock"))?;
-    if !try_flock(&lock)? {
-        bail!("job {id} already has a supervisor");
-    }
+    let Some(lock) = take_lock(&d.join("lock"))? else { bail!("job {id} already has a supervisor") };
     let mut record: Record = paths::read_json(&d.join("job.json")).context("reading job.json")?;
     record.supervisor_pid = Some(std::process::id());
     paths::write_json(&d.join("job.json"), &record)?;
     // The shared twin of the job lock, for accounts that cannot read `d`.
     let shared_lock = match index_file(crate::users::uid(), id, "lock") {
-        Some(p) => {
-            let f = open_lock(&p)?;
-            try_flock(&f)?;
-            Some(f)
-        }
+        Some(p) => take_lock(&p)?,
         None => None,
     };
     publish(&record, None);
@@ -408,8 +425,7 @@ pub fn supervise(id: &str) -> Result<()> {
     let mut held_locks = Vec::new();
     for name in &record.spec.locks {
         let path = lock_file_for(name);
-        let f = open_lock(&path)?;
-        if !try_flock(&f)? {
+        let Some(f) = take_lock(&path)? else {
             let holder = std::fs::read_to_string(path.with_extension("owner")).unwrap_or_default();
             return finish(Outcome {
                 code: None,
@@ -417,10 +433,10 @@ pub fn supervise(id: &str) -> Result<()> {
                 finished: paths::now_ms(),
                 error: Some(format!("lock {name:?} is held by {}", holder.trim())),
             });
-        }
+        };
         let account = record.user.clone().unwrap_or_else(crate::users::current);
         let holder = format!("{id} ({}, account {} uid {})", record.spec.owner, account.name, account.uid);
-        paths::write_atomic(&path.with_extension("owner"), holder.as_bytes())?;
+        paths::write_in_place(&path.with_extension("owner"), holder.as_bytes())?;
         held_locks.push(f);
     }
 
@@ -466,6 +482,7 @@ pub fn supervise(id: &str) -> Result<()> {
         }
     };
     record.pid = Some(child.id());
+    record.pid_ident = crate::procs::ident(child.id());
     record.started = Some(paths::now_ms());
     paths::write_json(&d.join("job.json"), &record)?;
     publish(&record, None);
@@ -610,7 +627,8 @@ fn auth_dialog_since(_since: u64) -> Option<u64> {
     None
 }
 
-fn list_own() -> Vec<Status> {
+/// This account's jobs only.
+pub fn list_own() -> Vec<Status> {
     std::fs::read_dir(root())
         .into_iter()
         .flatten()
@@ -662,23 +680,38 @@ pub fn wait(id: &str, timeout: Duration) -> Result<Status> {
 }
 
 /// SIGTERM to the job's process group; the supervisor then records the exit.
-/// Another account's job can only be cancelled by root.
+/// Another account's job can only be cancelled by root, which runs the
+/// cancel as that account against its own job record, never the index.
 pub fn cancel(id: &str) -> Result<Status> {
     let s = status(id)?;
     if s.finished() {
         return Ok(s);
     }
-    let mut d = dir(id);
+    let d = dir(id);
     if !d.join("job.json").is_file() {
-        let owner = s.record.user.as_ref().map_or_else(|| "another account".into(), |u| u.name.clone());
+        let owner = s.record.user.clone().context("job has no account")?;
         if !crate::users::is_root() {
-            bail!("job {id} belongs to {owner}; only {owner} or root can cancel it");
+            bail!("job {id} belongs to {}; only {0} or root can cancel it", owner.name);
         }
-        d = find_foreign(id).map(|e| e.dir).context("job left the shared index")?;
+        let out = Command::new("sudo")
+            .args(["-n", "-H", "-u", &owner.name, "--"])
+            .arg(std::env::current_exe()?)
+            .args(["job", "cancel", id])
+            .stdin(Stdio::null())
+            .output()
+            .context("running cancel as the account")?;
+        if !out.status.success() {
+            bail!("cancel as {}: {}", owner.name, String::from_utf8_lossy(&out.stderr).trim());
+        }
+        return status(id);
     }
     let Some(pid) = s.record.pid else { bail!("job {id} has no command pid yet") };
     if s.record.boot != boot_time() {
         bail!("job {id} is from an earlier boot");
+    }
+    let Some(ident) = s.record.pid_ident else { bail!("job {id} predates process identities; cancel it by hand") };
+    if crate::procs::ident(pid) != Some(ident) {
+        bail!("pid {pid} is no longer job {id}'s command");
     }
     std::fs::write(d.join("cancelled"), b"")?;
     if unsafe { libc::kill(-(pid as i32), libc::SIGTERM) } != 0 {
@@ -737,6 +770,7 @@ mod tests {
             boot: boot_time(),
             supervisor_pid: None,
             pid: None,
+            pid_ident: None,
             started: None,
             user: None,
         };
@@ -827,6 +861,7 @@ mod tests {
                 boot: boot_time(),
                 supervisor_pid: Some(1),
                 pid: Some(1),
+                pid_ident: None,
                 started: Some(paths::now_ms() - 60_000),
                 user: None,
             };
@@ -850,15 +885,20 @@ mod tests {
     }
 
     #[test]
-    fn shared_dir_publishes_jobs_and_holds_resource_locks_for_every_account() {
+    fn shared_dir_publishes_job_status_and_holds_resource_locks_for_every_account() {
         use std::os::unix::fs::PermissionsExt;
         with_shared(|shared| {
-            run(Spec { id: "mine".into(), cmd: sh("exit 0"), locks: vec!["~/repo".into()], ..Default::default() })
-                .join()
-                .unwrap()
-                .unwrap();
+            let env = std::collections::BTreeMap::from([("API_TOKEN".to_string(), "hunter2".to_string())]);
+            let spec =
+                Spec { id: "mine".into(), cmd: sh("exit 0"), locks: vec!["~/repo".into()], env, ..Default::default() };
+            run(spec).join().unwrap().unwrap();
             let uid = crate::users::uid();
-            let entry: IndexEntry = paths::read_json(&shared.join(format!("jobs/{uid}.mine.json"))).unwrap();
+            let path = shared.join(format!("jobs/{uid}.mine.json"));
+            let text = std::fs::read_to_string(&path).unwrap();
+            for private in ["hunter2", "API_TOKEN", "exit 0", "~/repo"] {
+                assert!(!text.contains(private), "{private} published: {text}");
+            }
+            let entry: IndexEntry = paths::read_json(&path).unwrap();
             assert_eq!(entry.outcome.unwrap().code, Some(0));
             let lock = std::fs::read_dir(shared.join("locks"))
                 .unwrap()
@@ -866,35 +906,35 @@ mod tests {
                 .find(|e| e.path().extension().is_some_and(|x| x == "lock"))
                 .unwrap();
             assert_eq!(lock.metadata().unwrap().permissions().mode() & 0o777, 0o664);
-            assert_eq!(std::fs::metadata(shared.join("locks")).unwrap().permissions().mode() & 0o7777, 0o2775);
+            assert_eq!(std::fs::metadata(shared.join("locks")).unwrap().permissions().mode() & 0o7777, 0o3775);
+            assert!(list().iter().any(|s| s.id == "mine" && s.state == State::Succeeded));
+        })
+    }
 
-            // Another account's running job: listed, readable, not cancellable.
+    #[test]
+    fn index_entries_whose_file_owner_differs_are_ignored() {
+        with_shared(|shared| {
+            // This account forges a running job for uid 4242, pointing root's
+            // cancel at pid 1. The file is not 4242's, so it is not a job.
             let ana = crate::users::User { name: "ana".into(), uid: 4242 };
             let record = Record {
-                spec: Spec { id: "theirs".into(), cmd: sh("sleep 100"), ..Default::default() },
+                spec: Spec { id: "theirs".into(), ..Default::default() },
                 host: host_name(),
                 created: paths::now_ms() - 60_000,
                 boot: boot_time(),
                 supervisor_pid: Some(1),
                 pid: Some(1),
+                pid_ident: None,
                 started: Some(paths::now_ms() - 60_000),
                 user: Some(ana),
             };
             let entry =
                 IndexEntry { record, dir: PathBuf::from("/nonexistent/theirs"), outcome: None, cancelled: false };
             paths::write_json(&shared.join("jobs/4242.theirs.json"), &entry).unwrap();
-            let theirs = open_lock(&shared.join("jobs/4242.theirs.lock")).unwrap();
-            assert!(try_flock(&theirs).unwrap());
-            let all = list();
-            assert!(all.iter().any(|s| s.id == "mine" && s.state == State::Succeeded));
-            let s = status("theirs").unwrap();
-            assert_eq!(s.state, State::Running);
-            if !crate::users::is_root() {
-                let e = cancel("theirs").unwrap_err().to_string();
-                assert!(e.contains("belongs to ana"), "{e}");
-            }
-            drop(theirs);
-            assert_eq!(status("theirs").unwrap().state, State::Lost);
+            let _held = take_lock(&shared.join("jobs/4242.theirs.lock")).unwrap().unwrap();
+            assert!(foreign().is_empty());
+            assert!(status("theirs").is_err());
+            assert!(cancel("theirs").is_err());
         })
     }
 
