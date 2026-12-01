@@ -508,7 +508,7 @@ pub fn supervise(id: &str) -> Result<()> {
         }
     };
     record.pid = Some(child.id());
-    record.pid_ident = crate::procs::ident(child.id());
+    record.pid_ident = crate::procs::ident(child.id()).ok().flatten();
     record.started = Some(paths::now_ms());
     paths::write_json(&d.join("job.json"), &record)?;
     publish(&record, None);
@@ -736,7 +736,7 @@ pub fn cancel(id: &str) -> Result<Status> {
         bail!("job {id} is from an earlier boot");
     }
     let ours = match s.record.pid_ident {
-        Some(ident) => crate::procs::ident(pid) == Some(ident),
+        Some(ident) => crate::procs::ident(pid).ok().flatten() == Some(ident),
         // Started by an older meshtop: the command is the live supervisor's child.
         None => {
             let ps = crate::procs::table();

@@ -174,7 +174,7 @@ pub fn add(
                 .unwrap_or_default()
                 .parse()
                 .context("the ref of a window or process lease is a pid, or pid:window title")?;
-            Some(crate::procs::ident(pid).with_context(|| format!("no process {pid}"))?)
+            Some(crate::procs::ident(pid)?.with_context(|| format!("no process {pid}"))?)
         }
         Kind::Tab | Kind::Sim => None,
     };
@@ -358,9 +358,10 @@ pub fn booted_sims() -> Vec<(String, String)> {
 
 // ---- closing ---------------------------------------------------------------
 
-/// Whether each process `procs::ident` named is gone or replaced.
+/// Whether the process `procs::ident` named is gone or replaced. An
+/// unreadable identity is not gone.
 fn gone(p: &(u32, u64)) -> bool {
-    crate::procs::ident(p.0) != Some(p.1)
+    crate::procs::ident(p.0).is_ok_and(|i| i != Some(p.1))
 }
 
 fn wait_gone(pids: &[(u32, u64)], limit: Duration) -> bool {
@@ -524,7 +525,7 @@ mod tests {
     fn terminate_skips_a_pid_whose_start_changed() {
         let mut child = Command::new("sleep").arg("30").spawn().unwrap();
         let pid = child.id();
-        let id = crate::procs::ident(pid).unwrap();
+        let id = crate::procs::ident(pid).unwrap().unwrap();
         assert_eq!(terminate(&[(pid, id + 1)], Duration::from_millis(200)).unwrap(), "already gone");
         assert!(child.try_wait().unwrap().is_none(), "a replaced pid must not be signalled");
         let reaper = std::thread::spawn(move || child.wait());

@@ -181,9 +181,16 @@ fn temp_dir(p: &str) -> bool {
     ["/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/"].iter().any(|t| p.starts_with(t))
 }
 
+/// The environment of `pid` when it was read. Every process has some, so an
+/// empty one is a failed read (macOS returns that for one it cannot read),
+/// and a failed read names no session either way: unknown.
+fn env_of(w: &World, pid: u32) -> Option<&BTreeMap<String, String>> {
+    w.env.get(&pid).filter(|e| !e.is_empty())
+}
+
 fn evidence(w: &World, r: &Row) -> Evidence {
     let mut ev = Evidence::default();
-    if let Some(env) = w.env.get(&r.pid) {
+    if let Some(env) = env_of(w, r.pid) {
         if let Some(p) = env.get("CLAUDE_PID").and_then(|p| p.parse().ok()) {
             ev.agent_pid = Some(p);
             ev.signs.push(format!("started by claude pid {p}"));
@@ -322,7 +329,7 @@ pub fn orphans(w: &World, o: &Options) -> (Vec<Finding>, HashMap<String, u64>) {
         let goes = |cr: &Row, parent_start: u64| {
             !protected(cr)
                 && cr.ident.is_some()
-                && w.env.contains_key(&cr.pid)
+                && env_of(w, cr.pid).is_some()
                 && match evidence(w, cr) {
                     ev if ev.agent_pid.is_none() && ev.thread.is_none() => cr.start >= parent_start,
                     ev => matches!(session(w, cr, &ev), Session::Gone { .. }),
@@ -759,8 +766,10 @@ pub fn lease_targets(ls: &[Lease], procs: &[Row]) -> HashMap<String, bool> {
     let mut tabs: HashMap<String, Option<HashSet<String>>> = HashMap::new();
     ls.iter()
         .map(|l| {
-            let alive =
-                |pid: u32| procs.iter().any(|r| r.pid == pid && l.target_ident.is_none_or(|i| r.ident == Some(i)));
+            // An unreadable identity is unknown, not gone: the lease stays.
+            let alive = |pid: u32| {
+                procs.iter().any(|r| r.pid == pid && l.target_ident.is_none_or(|i| r.ident.is_none_or(|ri| ri == i)))
+            };
             let present = match l.kind {
                 Kind::Window | Kind::Process => l.pid().is_some_and(alive),
                 Kind::Sim => sims.as_ref().is_none_or(|s| s.contains(&l.target)),
@@ -790,7 +799,7 @@ pub fn apply(f: &Finding, force: bool, o: &Options) -> Result<String> {
         Action::Terminate { pids } => leases::terminate(pids, Duration::from_secs(10))?,
         Action::Quit { pid, ident } => leases::quit_app(*pid, *ident, force)?,
         Action::CloseWindow { pid, ident, title } => {
-            if crate::procs::ident(*pid) == Some(*ident) {
+            if crate::procs::ident(*pid)? == Some(*ident) {
                 leases::close_window(*pid, title)?
             } else {
                 "already gone".into()
@@ -906,6 +915,7 @@ mod tests {
             row(713, 712, 690, "node", "node below-unknown.js"),
             Row { start: NOW / 1000 - 9000, ..row(714, 702, 690, "node", "node older.js") },
             row(715, 702, 690, "node", "node unread.js"),
+            row(716, 702, 690, "node", "node empty-env.js"),
             // A person's detached Playwright driver: agent-shaped command
             // line, no agent session in its environment.
             row(750, 1, 749, "node", "node /opt/playwright-core/cli.js run-driver"),
@@ -930,10 +940,11 @@ mod tests {
                 (730, env(&[("CLAUDE_PID", "729"), ("T3CODE_THREAD_ID", "fresh")])),
                 (760, env(&[("CLAUDE_PID", "759")])),
                 (705, env(&[("CLAUDE_PID", "600")])),
-                (703, env(&[])),
+                (703, env(&[("PATH", "/bin")])),
+                (716, env(&[])),
                 (712, env(&[("CLAUDE_PID", "719"), ("T3CODE_THREAD_ID", "elsewhere")])),
-                (713, env(&[])),
-                (714, env(&[])),
+                (713, env(&[("PATH", "/bin")])),
+                (714, env(&[("PATH", "/bin")])),
             ]),
             services: HashSet::from([800, 500]),
             job_pids: HashSet::from([802, 803]),
@@ -963,9 +974,10 @@ mod tests {
     #[test]
     fn live_sessions_and_protected_processes_are_never_findings() {
         let (f, _) = orphans(&world(), &Options::default());
-        for pid in
-            [500, 600, 601, 602, 705, 706, 707, 708, 710, 712, 713, 714, 715, 800, 801, 802, 803, 804, 805, 806, 807]
-        {
+        for pid in [
+            500, 600, 601, 602, 705, 706, 707, 708, 710, 712, 713, 714, 715, 716, 800, 801, 802, 803, 804, 805, 806,
+            807,
+        ] {
             assert!(by_target(&f, pid).is_none(), "pid {pid} must not be a finding: {:?}", by_target(&f, pid));
         }
     }
@@ -1055,6 +1067,17 @@ mod tests {
             ttl_ms: ttl,
             owner_gone_since: None,
         }
+    }
+
+    #[test]
+    fn a_lease_whose_target_identity_is_unreadable_is_kept() {
+        let l = lease("p", Kind::Process, "702", leases::Owner::default(), None);
+        let rows = |ident: Option<u64>| vec![Row { ident, ..row(702, 1, 690, "node", "node") }];
+        let present = |procs: &[Row]| lease_targets(std::slice::from_ref(&l), procs)["p"];
+        assert!(present(&rows(l.target_ident)));
+        assert!(present(&rows(None)), "unreadable is unknown, not gone");
+        assert!(!present(&rows(Some(1))), "a different process");
+        assert!(!present(&[]), "pid absent");
     }
 
     #[test]

@@ -93,6 +93,32 @@ pub fn parse(stat: &str, args: &str, now_s: u64) -> Vec<Row> {
     out
 }
 
+/// What one kernel read says about a process. Everything that decides
+/// whether it may be signalled comes from here, so it all describes the one
+/// process `ident` names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Info {
+    pub ppid: u32,
+    pub pgid: u32,
+    pub uid: u32,
+    /// Start in microseconds since the epoch: with the pid, one process.
+    pub ident: u64,
+    pub tty: Option<String>,
+}
+
+/// Takes the kernel's word over a `ps` row, which may be older: the row's
+/// pid could belong to a newer process by now.
+pub fn merge(r: &mut Row, i: Info) {
+    r.ppid = i.ppid;
+    r.pgid = i.pgid;
+    r.uid = i.uid;
+    r.start = i.ident / 1_000_000;
+    r.tty = i.tty;
+    r.ident = Some(i.ident);
+}
+
+/// Every process. A row whose kernel info cannot be read keeps the coarse
+/// `ps` start and no `ident`, so it is never signalled.
 pub fn table() -> Vec<Row> {
     let ps = |fields: &str| {
         Command::new("ps")
@@ -103,39 +129,76 @@ pub fn table() -> Vec<Row> {
     };
     let stat = ps("pid=,ppid=,pgid=,uid=,rss=,%cpu=,etime=,tty=,comm=");
     let args = ps("pid=,args=");
-    let mut rows = parse(&stat, &args, crate::paths::now_ms() / 1000);
-    for r in &mut rows {
-        // A pid reused between `ps` and this read starts later than listed.
-        r.ident = ident(r.pid).filter(|i| (i / 1_000_000).abs_diff(r.start) <= 2);
+    let mut rows = Vec::new();
+    for mut r in parse(&stat, &args, crate::paths::now_ms() / 1000) {
+        match info(r.pid) {
+            Ok(Some(i)) => merge(&mut r, i),
+            Ok(None) => continue,
+            Err(_) => {}
+        }
+        rows.push(r);
     }
     rows
 }
 
-/// The start of `pid` in microseconds since the epoch, read at this moment.
-/// With the pid it names one process: a reused pid starts later. `None`
-/// when no such process exists.
+/// `Ok(None)` when no process has `pid`; an error when one may but cannot
+/// be read, which says nothing about whether it is gone.
 #[cfg(target_os = "macos")]
-pub fn ident(pid: u32) -> Option<u64> {
-    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+pub fn info(pid: u32) -> std::io::Result<Option<Info>> {
+    let mut b: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
-    let n = unsafe { libc::proc_pidinfo(pid as i32, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
-    (n == size).then(|| info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
+    let n = unsafe { libc::proc_pidinfo(pid as i32, libc::PROC_PIDTBSDINFO, 0, (&raw mut b).cast(), size) };
+    if n != size {
+        let e = std::io::Error::last_os_error();
+        return if n <= 0 && e.raw_os_error() == Some(libc::ESRCH) { Ok(None) } else { Err(e) };
+    }
+    let tty = (b.e_tdev != u32::MAX).then(|| {
+        let name = unsafe { libc::devname(b.e_tdev as libc::dev_t, libc::S_IFCHR) };
+        if name.is_null() { String::new() } else { unsafe { std::ffi::CStr::from_ptr(name) }.to_string_lossy().into() }
+    });
+    Ok(Some(Info {
+        ppid: b.pbi_ppid,
+        pgid: b.pbi_pgid,
+        uid: b.pbi_uid,
+        ident: b.pbi_start_tvsec * 1_000_000 + b.pbi_start_tvusec,
+        tty: tty.filter(|t| !t.is_empty()),
+    }))
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn ident(pid: u32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // Field 22, counted after the parenthesised command name.
-    let ticks: u64 = stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()?;
+pub fn info(pid: u32) -> std::io::Result<Option<Info>> {
+    use std::os::unix::fs::MetadataExt;
+    let bad = || std::io::Error::other(format!("/proc/{pid}/stat unreadable"));
+    let f = match std::fs::File::open(format!("/proc/{pid}/stat")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        r => r?,
+    };
+    let uid = f.metadata()?.uid();
+    let stat = std::io::read_to_string(f)?;
+    // Fields after the parenthesised command name, from field 3 (state).
+    let rest: Vec<&str> = stat.rsplit_once(')').ok_or_else(bad)?.1.split_whitespace().collect();
+    let num = |i: usize| rest.get(i).and_then(|v| v.parse::<u64>().ok()).ok_or_else(bad);
     let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64;
-    Some(sysinfo::System::boot_time() * 1_000_000 + ticks * 1_000_000 / hz)
+    Ok(Some(Info {
+        ppid: num(1)? as u32,
+        pgid: num(2)? as u32,
+        uid,
+        ident: sysinfo::System::boot_time() * 1_000_000 + num(19)? * 1_000_000 / hz,
+        tty: (num(4)? != 0).then(|| format!("tty{}", num(4).unwrap_or(0))),
+    }))
+}
+
+/// `info(pid)`'s start alone.
+pub fn ident(pid: u32) -> std::io::Result<Option<u64>> {
+    Ok(info(pid)?.map(|i| i.ident))
 }
 
 /// Sends `sig` to `pid` only while it is still the process `ident` names,
 /// checked right before the signal. `Ok(false)` when it is gone or
-/// replaced; any other failure, such as EPERM, is an error.
+/// replaced; an unreadable identity or a refused signal, such as EPERM, is
+/// an error.
 pub fn signal(pid: u32, ident: u64, sig: i32) -> std::io::Result<bool> {
-    if self::ident(pid) != Some(ident) {
+    if self::ident(pid)? != Some(ident) {
         return Ok(false);
     }
     if unsafe { libc::kill(pid as i32, sig) } == 0 {
@@ -204,16 +267,31 @@ mod tests {
     }
 
     #[test]
+    fn kernel_info_replaces_a_stale_ps_row() {
+        // ps listed an orphan (ppid 1) at 1000s; by the kernel read, its pid
+        // belongs to a process started half a second later under pid 500.
+        let mut r = Row { pid: 42, ppid: 1, pgid: 41, uid: 501, start: 1000, ..Default::default() };
+        let i = Info { ppid: 500, pgid: 500, uid: 501, ident: 1_000_500_000, tty: Some("ttys001".into()) };
+        merge(&mut r, i);
+        assert_eq!((r.ppid, r.pgid, r.ident, r.tty.as_deref()), (500, 500, Some(1_000_500_000), Some("ttys001")));
+        // Read straight from the kernel for this process.
+        let me = info(std::process::id()).unwrap().unwrap();
+        assert_eq!(me.ppid, std::os::unix::process::parent_id());
+        assert_eq!(me.uid, crate::users::uid());
+        assert!(info(u32::MAX >> 1).unwrap().is_none());
+    }
+
+    #[test]
     fn ident_names_one_process() {
         let me = std::process::id();
-        let a = ident(me).unwrap();
-        assert_eq!(ident(me), Some(a));
+        let a = ident(me).unwrap().unwrap();
+        assert_eq!(ident(me).unwrap(), Some(a));
         assert!((a / 1_000_000).abs_diff(crate::paths::now_ms() / 1000) < 86_400 * 365);
         assert!(!signal(me, a + 1, 0).unwrap(), "a different start must not be signalled");
         assert!(signal(me, a, 0).unwrap());
         // launchd or init: not ours to signal, and not gone either.
         if crate::users::uid() != 0
-            && let Some(i) = ident(1)
+            && let Ok(Some(i)) = ident(1)
         {
             assert!(signal(1, i, 0).is_err());
         }

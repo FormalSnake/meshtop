@@ -450,7 +450,9 @@ pub fn remove(w: &Worktree, cx: &Scan, release_claim: bool) -> Result<()> {
         fresh.verdict = verdict(&mut fresh, cx);
     }
     match fresh.verdict {
-        Verdict::Removable => {
+        // One path only: `git worktree prune` would also drop other missing
+        // worktrees, including ones kept for a detached HEAD.
+        Verdict::Removable | Verdict::Prunable => {
             let out = Command::new("git").arg("-C").arg(&w.repo).args(["worktree", "remove"]).arg(&w.path).output()?;
             if !out.status.success() {
                 bail!("git worktree remove: {}", String::from_utf8_lossy(&out.stderr).trim());
@@ -461,10 +463,6 @@ pub fn remove(w: &Worktree, cx: &Scan, release_claim: bool) -> Result<()> {
             {
                 let _ = std::fs::remove_dir(parent);
             }
-            Ok(())
-        }
-        Verdict::Prunable => {
-            git(&w.repo, &["worktree", "prune"]).context("git worktree prune failed")?;
             Ok(())
         }
         Verdict::Keep => bail!("kept: {}", fresh.reasons.join("; ")),
@@ -647,6 +645,15 @@ mod tests {
         let all = inventory(std::slice::from_ref(&root), &cx());
         assert_eq!(find(&all, "det").verdict, Verdict::Keep, "{:?}", find(&all, "det").reasons);
         assert!(remove(find(&all, "det"), &cx(), false).is_err());
+        // Removing another missing worktree leaves its registration alone.
+        sh(&repo, &["worktree", "add", "-q", "-b", "gone", root.join("repo-wt/gone").to_str().unwrap()]);
+        std::fs::remove_dir_all(root.join("repo-wt/gone")).unwrap();
+        let all = inventory(std::slice::from_ref(&root), &cx());
+        assert_eq!(find(&all, "gone").verdict, Verdict::Prunable);
+        remove(find(&all, "gone"), &cx(), false).unwrap();
+        let all = inventory(std::slice::from_ref(&root), &cx());
+        assert!(all.iter().any(|w| w.path.ends_with("det")), "the detached registration must survive");
+        assert!(!all.iter().any(|w| w.path.ends_with("gone")));
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
