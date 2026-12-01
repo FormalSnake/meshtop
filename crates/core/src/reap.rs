@@ -632,12 +632,26 @@ fn services() -> HashSet<u32> {
                 out.extend(line.split_whitespace().next().and_then(|p| p.parse::<u32>().ok()));
             }
         }
-    } else if let Ok(o) =
-        std::process::Command::new("systemctl").args(["--user", "show", "--property=MainPID", "--value", "*"]).output()
+    } else if let Ok(o) = std::process::Command::new("systemctl")
+        .args(["--user", "list-units", "--type=service", "--state=running", "--no-legend", "--plain"])
+        .output()
     {
-        out.extend(
-            String::from_utf8_lossy(&o.stdout).lines().filter_map(|l| l.trim().parse::<u32>().ok()).filter(|p| *p > 0),
-        );
+        let units: Vec<String> = String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .filter_map(|l| l.split_whitespace().next().map(String::from))
+            .collect();
+        if let Ok(o) = std::process::Command::new("systemctl")
+            .args(["--user", "show", "--property=MainPID", "--value"])
+            .args(&units)
+            .output()
+        {
+            out.extend(
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .filter_map(|l| l.trim().parse::<u32>().ok())
+                    .filter(|p| *p > 0),
+            );
+        }
     }
     out
 }
