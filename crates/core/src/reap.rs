@@ -4,13 +4,16 @@
 //! world and acting on findings are the only parts that touch the system.
 //!
 //! Nothing owned by a live agent session or by a person is ever a target:
-//! - an orphan needs positive evidence that an agent started it (the agent's
-//!   environment, an MCP server command line, a headless browser on a temp
-//!   profile, a working directory in an agent scratch dir), a dead parent
-//!   (reparented to launchd or init) and a dead process group leader;
+//! - an orphan is acted on only when its own environment names the agent
+//!   session that started it (`CLAUDE_PID`, `T3CODE_THREAD_ID`) and that
+//!   session is over, its parent is dead (reparented to launchd or init) and
+//!   its process group leader is dead. A command line or working directory
+//!   that looks like an agent's (an MCP server, a headless browser, a scratch
+//!   dir) is reported, never acted on;
 //! - a declared launchd service, a group or session leader (a daemon), a
 //!   process on a terminal with a live shell, and `meshtop job` processes are
-//!   never orphans;
+//!   never orphans, and every descendant signalled with an orphan passes the
+//!   same checks;
 //! - a session counts as alive while its agent process runs or its T3 thread
 //!   is live, and as unknown (report only) when neither can be read;
 //! - worktrees go only through `worktrees::remove`, which re-checks and never
@@ -218,6 +221,10 @@ enum Session {
 }
 
 fn session(w: &World, r: &Row, ev: &Evidence) -> Session {
+    if ev.agent_pid.is_none() && ev.thread.is_none() {
+        let signs = if ev.signs.is_empty() { "no agent signs".into() } else { ev.signs.join(", ") };
+        return Session::Unknown(format!("{signs}, but no agent session in its environment"));
+    }
     let by_pid = |p: u32| w.procs.iter().find(|x| x.pid == p);
     let mut label = Vec::new();
     if let Some(p) = ev.agent_pid {
@@ -281,21 +288,25 @@ pub fn orphans(w: &World, o: &Options) -> (Vec<Finding>, HashMap<String, u64>) {
     let live_ttys: HashSet<&str> =
         w.procs.iter().filter(|r| SHELLS.contains(&r.name.as_str())).filter_map(|r| r.tty.as_deref()).collect();
 
+    // Never signalled, as an orphan or as one's descendant. A group leader
+    // is a daemon or a launchd job, not a leftover child.
+    let protected = |r: &Row| {
+        r.uid != w.uid
+            || r.pid <= 1
+            || r.zombie()
+            || mine.contains(&r.pid)
+            || r.pid == r.pgid
+            || w.services.contains(&r.pid)
+            || w.job_pids.contains(&r.pid)
+            || r.tty.as_deref().is_some_and(|t| live_ttys.contains(t))
+            || matches!(session(w, r, &evidence(w, r)), Session::Alive)
+    };
+
     let mut out = Vec::new();
     let mut seen = HashMap::new();
     for r in &w.procs {
         let reparented = r.ppid == 1 || !by_pid.contains_key(&r.ppid);
-        if r.uid != w.uid || !reparented || r.pid <= 1 || r.zombie() || mine.contains(&r.pid) {
-            continue;
-        }
-        // A group leader is a daemon or a launchd job, not a leftover child.
-        if r.pid == r.pgid || w.services.contains(&r.pid) || w.job_pids.contains(&r.pid) {
-            continue;
-        }
-        if r.tty.as_deref().is_some_and(|t| live_ttys.contains(t)) {
-            continue;
-        }
-        if by_pid.contains_key(&r.pgid) {
+        if !reparented || by_pid.contains_key(&r.pgid) || protected(r) {
             continue;
         }
         let ev = evidence(w, r);
@@ -306,7 +317,7 @@ pub fn orphans(w: &World, o: &Options) -> (Vec<Finding>, HashMap<String, u64>) {
         let mut pids = vec![(r.pid, r.start)];
         let mut stack = children.get(&r.pid).cloned().unwrap_or_default();
         while let Some(c) = stack.pop() {
-            if let Some(cr) = by_pid.get(&c).filter(|cr| !cr.zombie() && !w.job_pids.contains(&cr.pid)) {
+            if let Some(cr) = by_pid.get(&c).filter(|cr| !protected(cr)) {
                 pids.push((cr.pid, cr.start));
                 stack.extend(children.get(&c).cloned().unwrap_or_default());
             }
@@ -666,13 +677,23 @@ pub fn gather(procs: Vec<Row>) -> World {
         .flatten()
         .collect();
     // Only reparented processes of this account can be orphans; read the
-    // environment of those alone.
+    // environment of those and of their descendants alone.
     let present: HashSet<u32> = procs.iter().map(|r| r.pid).collect();
-    let candidates: Vec<u32> = procs
+    let mut candidates: HashSet<u32> = procs
         .iter()
         .filter(|r| r.uid == uid && (r.ppid == 1 || !present.contains(&r.ppid)) && r.pid != r.pgid)
         .map(|r| r.pid)
         .collect();
+    let mut grew = true;
+    while grew {
+        grew = false;
+        for r in &procs {
+            if r.uid == uid && candidates.contains(&r.ppid) && r.ppid != 1 && candidates.insert(r.pid) {
+                grew = true;
+            }
+        }
+    }
+    let candidates: Vec<u32> = candidates.into_iter().collect();
     let details = crate::procs::details(&candidates);
     let (env, cwd) = details.into_iter().fold((HashMap::new(), HashMap::new()), |(mut e, mut c), (pid, (env, dir))| {
         e.insert(pid, env);
@@ -738,39 +759,35 @@ pub fn lease_targets(ls: &[Lease], procs: &[Row]) -> HashMap<String, bool> {
 
 // ---- acting --------------------------------------------------------------
 
-/// Carries out one finding's action, re-checking each pid against a fresh
-/// process table so nothing that replaced it since the scan is touched.
-pub fn apply(f: &Finding, force: bool, cx: Option<&worktrees::Scan>) -> Result<String> {
-    let fresh = crate::procs::table();
-    let same =
-        |pid: u32, start: u64| fresh.iter().any(|r| r.pid == pid && (start == 0 || r.start.abs_diff(start) <= 2));
+/// Carries out one finding's action. Each pid is pinned to its precise
+/// start (`procs::ident`) when it still matches the start the scan saw, and
+/// re-checked against it before every signal. Worktrees are judged again on
+/// T3 state and working directories read right now.
+pub fn apply(f: &Finding, force: bool, o: &Options) -> Result<String> {
+    let ident =
+        |pid: u32, start: u64| crate::procs::ident(pid).filter(|i| start == 0 || (i / 1_000_000).abs_diff(start) <= 2);
     let out = match &f.action {
         Action::None => return Ok("nothing to do".into()),
         Action::Terminate { pids } => {
-            let live: Vec<u32> = pids.iter().filter(|(p, s)| same(*p, *s)).map(|(p, _)| *p).collect();
+            let live: Vec<(u32, u64)> = pids.iter().filter_map(|(p, s)| Some((*p, ident(*p, *s)?))).collect();
             if live.is_empty() { "already gone".into() } else { leases::terminate(&live, Duration::from_secs(10))? }
         }
-        Action::Quit { pid, start } => {
-            if !same(*pid, *start) {
-                "already gone".into()
-            } else {
-                leases::quit_app(*pid, force)?
-            }
-        }
-        Action::CloseWindow { pid, start, title } => {
-            if !same(*pid, *start) {
-                "already gone".into()
-            } else {
-                leases::close_window(*pid, title)?
-            }
-        }
+        Action::Quit { pid, start } => match ident(*pid, *start) {
+            Some(i) => leases::quit_app(*pid, i, force)?,
+            None => "already gone".into(),
+        },
+        Action::CloseWindow { pid, start, title } => match ident(*pid, *start) {
+            Some(_) => leases::close_window(*pid, title)?,
+            None => "already gone".into(),
+        },
         Action::CloseTab { app, tab } => leases::close_tab(app, tab)?,
         Action::ShutdownSim { udid } => leases::shutdown_sim(udid)?,
         Action::RemoveWorktree { repo, path } | Action::PruneWorktree { repo, path } => {
-            let Some(cx) = cx else { bail!("no worktree scan") };
-            let list = worktrees::inventory(std::slice::from_ref(repo), cx);
+            let mut cx = worktrees::Scan::gather(o.min_idle_ms);
+            release_finished(&mut cx, crate::t3::threads(&paths::home()).as_ref(), paths::now_ms(), o.grace_ms);
+            let list = worktrees::inventory(std::slice::from_ref(repo), &cx);
             let Some(w) = list.iter().find(|w| &w.path == path) else { return Ok("already gone".into()) };
-            worktrees::remove(w, cx, false)?;
+            worktrees::remove(w, &cx, false)?;
             "removed; branch kept".into()
         }
         Action::ForgetJob { id } => {
@@ -856,6 +873,18 @@ mod tests {
             row(807, 1, 770, "python3", "python3 -m http.server"),
             // Dead claude, inside grace: its thread settled a minute ago.
             row(730, 1, 729, "node", "vite dev"),
+            // Dead claude, no thread: grace counts from the first sighting.
+            row(760, 1, 759, "node", "vite dev"),
+            // Below the dead dev server, never signalled with it: a live
+            // session's process, another account's, a daemon that made
+            // itself a group leader (and its child).
+            row(705, 702, 690, "node", "node watcher.js"),
+            Row { uid: 502, ..row(706, 702, 690, "node", "node other.js") },
+            row(707, 702, 707, "redis-server", "redis-server"),
+            row(708, 707, 707, "redis-check", "redis-check"),
+            // A person's detached Playwright driver: agent-shaped command
+            // line, no agent session in its environment.
+            row(750, 1, 749, "node", "node /opt/playwright-core/cli.js run-driver"),
         ];
         let procs = procs
             .into_iter()
@@ -875,6 +904,8 @@ mod tests {
                 (804, env(&[("CLAUDE_PID", "700")])),
                 (806, env(&[("CLAUDE_PID", "700")])),
                 (730, env(&[("CLAUDE_PID", "729"), ("T3CODE_THREAD_ID", "fresh")])),
+                (760, env(&[("CLAUDE_PID", "759")])),
+                (705, env(&[("CLAUDE_PID", "600")])),
             ]),
             services: HashSet::from([800, 500]),
             job_pids: HashSet::from([802, 803]),
@@ -903,7 +934,7 @@ mod tests {
     #[test]
     fn live_sessions_and_protected_processes_are_never_findings() {
         let (f, _) = orphans(&world(), &Options::default());
-        for pid in [500, 600, 601, 602, 710, 800, 801, 802, 803, 804, 805, 806, 807] {
+        for pid in [500, 600, 601, 602, 705, 706, 707, 708, 710, 800, 801, 802, 803, 804, 805, 806, 807] {
             assert!(by_target(&f, pid).is_none(), "pid {pid} must not be a finding: {:?}", by_target(&f, pid));
         }
     }
@@ -917,20 +948,32 @@ mod tests {
     }
 
     #[test]
+    fn command_line_alone_never_acts() {
+        let mut w = world();
+        w.seen = [704, 750].map(|p| (format!("{p}@{}", NOW / 1000 - 7200), NOW - 86_400_000)).into();
+        let (f, _) = orphans(&w, &Options { grace_ms: 0, ..Default::default() });
+        for pid in [704, 750] {
+            let x = by_target(&f, pid).unwrap();
+            assert_eq!(x.action, Action::None, "pid {pid}");
+            assert!(x.reason.contains("no agent session in its environment"), "{}", x.reason);
+        }
+    }
+
+    #[test]
     fn grace_counts_from_the_thread_or_first_sighting() {
         let w = world();
         let (f, seen) = orphans(&w, &Options::default());
         // Settled a minute ago: within the 30 minute grace.
         assert_eq!(by_target(&f, 730).unwrap().action, Action::None);
-        // An MCP server with no thread: first seen now, so it waits.
-        let mcp = by_target(&f, 704).unwrap();
-        assert_eq!(mcp.action, Action::None);
-        assert!(mcp.reason.contains("first seen orphaned now"));
+        // A dead claude with no thread: first seen now, so it waits.
+        let x = by_target(&f, 760).unwrap();
+        assert_eq!(x.action, Action::None);
+        assert!(x.reason.contains("first seen orphaned now"));
         // Seen 31 minutes ago: past grace.
         let mut w = world();
         w.seen = seen.into_keys().map(|k| (k, NOW - 31 * 60_000)).collect();
         let (f, _) = orphans(&w, &Options::default());
-        assert!(matches!(by_target(&f, 704).unwrap().action, Action::Terminate { .. }));
+        assert!(matches!(by_target(&f, 760).unwrap().action, Action::Terminate { .. }));
         // grace 0 acts at once.
         let (f, _) = orphans(&world(), &Options { grace_ms: 0, ..Default::default() });
         assert!(matches!(by_target(&f, 730).unwrap().action, Action::Terminate { .. }));

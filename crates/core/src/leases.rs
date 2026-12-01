@@ -358,44 +358,50 @@ pub fn booted_sims() -> Vec<(String, String)> {
 
 // ---- closing ---------------------------------------------------------------
 
-fn alive(pid: u32) -> bool {
-    unsafe { libc::kill(pid as i32, 0) == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) }
+/// Whether each process `procs::ident` named is gone or replaced.
+fn gone(p: &(u32, u64)) -> bool {
+    crate::procs::ident(p.0) != Some(p.1)
 }
 
-fn wait_gone(pids: &[u32], limit: Duration) -> bool {
+fn wait_gone(pids: &[(u32, u64)], limit: Duration) -> bool {
     let deadline = Instant::now() + limit;
     while Instant::now() < deadline {
-        if pids.iter().all(|p| !alive(*p)) {
+        if pids.iter().all(gone) {
             return true;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    pids.iter().all(|p| !alive(*p))
+    pids.iter().all(gone)
 }
 
-/// SIGTERM, then SIGKILL to whatever is left after `limit`.
-pub fn terminate(pids: &[u32], limit: Duration) -> Result<String> {
-    for p in pids {
-        unsafe { libc::kill(*p as i32, libc::SIGTERM) };
+/// SIGTERM, then SIGKILL to whatever is left after `limit`. Each process is
+/// a pid with its `procs::ident`, re-checked right before every signal, so a
+/// pid reused during the wait is never hit.
+pub fn terminate(pids: &[(u32, u64)], limit: Duration) -> Result<String> {
+    let sent: Vec<(u32, u64)> =
+        pids.iter().copied().filter(|(p, i)| crate::procs::signal(*p, *i, libc::SIGTERM)).collect();
+    if sent.is_empty() {
+        return Ok("already gone".into());
     }
-    if wait_gone(pids, limit) {
-        return Ok(format!("{} stopped on TERM", pids.len()));
+    if wait_gone(&sent, limit) {
+        return Ok(format!("{} stopped on TERM", sent.len()));
     }
-    let left: Vec<u32> = pids.iter().copied().filter(|p| alive(*p)).collect();
-    for p in &left {
-        unsafe { libc::kill(*p as i32, libc::SIGKILL) };
-    }
+    let left: Vec<(u32, u64)> =
+        sent.iter().copied().filter(|(p, i)| crate::procs::signal(*p, *i, libc::SIGKILL)).collect();
     if wait_gone(&left, Duration::from_secs(3)) {
-        Ok(format!("{} stopped, {} needed KILL", pids.len(), left.len()))
+        Ok(format!("{} stopped, {} needed KILL", sent.len(), left.len()))
     } else {
-        bail!("still running after KILL: {left:?}")
+        bail!("still running after KILL: {:?}", left.iter().map(|p| p.0).collect::<Vec<_>>())
     }
 }
 
-/// Asks the app at `pid` to quit, as the Dock's Quit does, so it can save or
-/// refuse. `force` makes it a force quit. A process that is no registered
-/// app gets SIGTERM (or SIGKILL with `force`) instead.
-pub fn quit_app(pid: u32, force: bool) -> Result<String> {
+/// Asks the app at `pid` (with its `procs::ident`) to quit, as the Dock's
+/// Quit does, so it can save or refuse. `force` makes it a force quit. A
+/// process that is no registered app gets SIGTERM (SIGKILL with `force`).
+pub fn quit_app(pid: u32, ident: u64, force: bool) -> Result<String> {
+    if gone(&(pid, ident)) {
+        return Ok("already gone".into());
+    }
     let script = format!(
         "ObjC.import('AppKit'); var a = $.NSRunningApplication.runningApplicationWithProcessIdentifier({pid}); \
          a.isNil() ? 'none' : (a.{} ? 'asked' : 'refused')",
@@ -403,14 +409,16 @@ pub fn quit_app(pid: u32, force: bool) -> Result<String> {
     );
     match osascript("JavaScript", &script)?.as_str() {
         "none" => {
-            unsafe { libc::kill(pid as i32, if force { libc::SIGKILL } else { libc::SIGTERM }) };
-            if wait_gone(&[pid], Duration::from_secs(10)) {
+            if !crate::procs::signal(pid, ident, if force { libc::SIGKILL } else { libc::SIGTERM }) {
+                return Ok("already gone".into());
+            }
+            if wait_gone(&[(pid, ident)], Duration::from_secs(10)) {
                 Ok("not a registered app; stopped on a signal".into())
             } else {
                 bail!("still running after a signal")
             }
         }
-        "asked" if wait_gone(&[pid], Duration::from_secs(10)) => Ok("quit when asked".into()),
+        "asked" if wait_gone(&[(pid, ident)], Duration::from_secs(10)) => Ok("quit when asked".into()),
         "asked" => bail!("asked to quit, still running (unsaved work or a dialog); --force to force quit"),
         other => bail!("the app refused to quit ({other})"),
     }
@@ -502,5 +510,17 @@ mod tests {
         assert_eq!(l.window_title(), Some("Untitled 2"));
         assert!(l.expired(1000));
         assert!(!l.expired(999));
+    }
+
+    #[test]
+    fn terminate_skips_a_pid_whose_start_changed() {
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id();
+        let id = crate::procs::ident(pid).unwrap();
+        assert_eq!(terminate(&[(pid, id + 1)], Duration::from_millis(200)).unwrap(), "already gone");
+        assert!(child.try_wait().unwrap().is_none(), "a replaced pid must not be signalled");
+        let reaper = std::thread::spawn(move || child.wait());
+        assert!(terminate(&[(pid, id)], Duration::from_secs(5)).unwrap().contains("stopped on TERM"));
+        reaper.join().unwrap().unwrap();
     }
 }

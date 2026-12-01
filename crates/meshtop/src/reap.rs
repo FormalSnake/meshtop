@@ -142,7 +142,6 @@ fn here(a: &ReapArgs) -> Result<(Vec<Finding>, usize)> {
         findings.extend(f);
     }
 
-    let mut cx = None;
     if want("worktrees") {
         let mut scan = worktrees::Scan::gather(o.min_idle_ms);
         let owners = scan.bindings.clone();
@@ -150,7 +149,6 @@ fn here(a: &ReapArgs) -> Result<(Vec<Finding>, usize)> {
         let roots = if a.roots.is_empty() { worktrees::default_roots() } else { a.roots.clone() };
         let list = worktrees::inventory(&roots, &scan);
         findings.extend(reap::worktree_findings(&w, &list, &owners));
-        cx = Some(scan);
     }
 
     if want("leftovers") && cfg!(target_os = "macos") {
@@ -174,7 +172,7 @@ fn here(a: &ReapArgs) -> Result<(Vec<Finding>, usize)> {
     let mut failed = 0;
     if a.apply {
         for f in findings.iter_mut().filter(|f| acts(f, a.include_unleased)) {
-            f.result = Some(match reap::apply(f, a.force, cx.as_ref()) {
+            f.result = Some(match reap::apply(f, a.force, &o) {
                 Ok(r) => format!("{}: {r}", f.action.verb()),
                 Err(e) => {
                     failed += 1;
@@ -191,10 +189,7 @@ fn here(a: &ReapArgs) -> Result<(Vec<Finding>, usize)> {
 /// acts with that account's rights. On macOS `launchctl asuser` puts the run
 /// in the account's GUI session, which closing a window or tab needs.
 fn as_root(a: &ReapArgs) -> Result<(Vec<Finding>, usize)> {
-    let accounts = match &a.user {
-        Some(n) => vec![users::by_name(n).with_context(|| format!("no account {n}"))?],
-        None => users::people(),
-    };
+    let accounts = accounts(a.user.as_deref())?;
     let exe = std::env::current_exe()?;
     let mut args = vec!["reap".to_string(), "--json".into(), "--grace".into(), a.grace.clone()];
     args.extend(["--min-idle-hours".into(), a.min_idle_hours.to_string(), "--job-ttl".into(), a.job_ttl.clone()]);
@@ -241,6 +236,19 @@ fn as_root(a: &ReapArgs) -> Result<(Vec<Finding>, usize)> {
     Ok((all, failed))
 }
 
+/// The accounts root reaps. Never root itself: the run as root would be
+/// this one again, without `--user`, and reap every account.
+fn accounts(user: Option<&str>) -> Result<Vec<users::Account>> {
+    let all = match user {
+        Some(n) => vec![users::by_name(n).with_context(|| format!("no account {n}"))?],
+        None => users::people(),
+    };
+    if let Some(r) = all.iter().find(|a| a.user.uid == 0) {
+        bail!("{} is root; reap people's accounts, not root's", r.user.name);
+    }
+    Ok(all)
+}
+
 // ---- leases ----------------------------------------------------------------
 
 #[derive(Subcommand)]
@@ -276,9 +284,11 @@ pub enum LeaseCmd {
     Release {
         id: String,
     },
-    /// Run a command and lease what it opened: the new app of `open -a`, the
-    /// new tab of `open -a Helium URL`, the simulator `simctl boot` booted,
-    /// or with `--kind process` the command itself, started detached.
+    /// Run a command and lease what it names and opened: the new app of
+    /// `open -a <App>` or `open <path>.app`, the new tab with the URL it
+    /// passes, the simulator whose udid it passes to `simctl boot`, or with
+    /// `--kind process` the command itself, started detached. Anything else
+    /// that appeared meanwhile may be someone else's and is not leased.
     Run {
         #[arg(long)]
         kind: String,
@@ -380,36 +390,109 @@ fn run(
         println!("leased {} (log {})", describe(&l), named.display());
         return Ok(0);
     }
-    // What is there before, so only what the command opened is leased.
-    let snapshot = || -> Result<HashSet<String>> {
+    // What is there before, so only what the command opened is leased:
+    // app pid and name, tab id and URL, simulator udid and name.
+    let snapshot = || -> Result<Vec<(String, String)>> {
         Ok(match kind {
-            Kind::Window => leases::gui_apps().into_iter().map(|(p, _)| p.to_string()).collect(),
-            Kind::Tab => leases::tabs(&app)?.into_iter().map(|(id, _)| id).collect(),
-            Kind::Sim => leases::booted_sims().into_iter().map(|(u, _)| u).collect(),
-            Kind::Process => HashSet::new(),
+            Kind::Window => leases::gui_apps().into_iter().map(|(p, n)| (p.to_string(), n)).collect(),
+            Kind::Tab => leases::tabs(&app)?,
+            Kind::Sim => leases::booted_sims(),
+            Kind::Process => vec![],
         })
     };
-    let before = snapshot()?;
+    let before: HashSet<String> = snapshot()?.into_iter().map(|(k, _)| k).collect();
     let status = Command::new(&cmd[0]).args(&cmd[1..]).status().with_context(|| format!("running {}", cmd[0]))?;
     let code = status.code().unwrap_or(1);
     let deadline = Instant::now() + Duration::from_secs(wait);
-    let new = loop {
-        let now = snapshot()?;
-        let new: Vec<String> = now.difference(&before).cloned().collect();
-        if !new.is_empty() || Instant::now() >= deadline {
-            break new;
+    let (new, target) = loop {
+        let new: Vec<(String, String)> = snapshot()?.into_iter().filter(|(k, _)| !before.contains(k)).collect();
+        let target = named(kind, &cmd, &new);
+        if target.is_some() || Instant::now() >= deadline {
+            break (new, target);
         }
         std::thread::sleep(Duration::from_millis(250));
     };
-    if new.is_empty() {
-        eprintln!("nothing new opened (already open, or still starting); no lease taken");
+    let Some(target) = target else {
+        if new.is_empty() {
+            eprintln!("nothing new opened (already open, or still starting); no lease taken");
+        } else {
+            let list: Vec<String> = new.iter().map(|(k, n)| format!("{k} ({n})")).collect();
+            eprintln!(
+                "the command names none of what appeared, or more than one: {}; no lease taken, use `lease add`",
+                list.join(", ")
+            );
+        }
         return Ok(if code == 0 { 1 } else { code });
-    }
-    let ps = procs::table();
-    for target in new {
-        let tab_app = (kind == Kind::Tab).then(|| app.clone());
-        let l = leases::add(kind, target, tab_app, owner.clone(), ttl, kind == Kind::Sim, &ps)?;
-        println!("leased {}", describe(&l));
-    }
+    };
+    let tab_app = (kind == Kind::Tab).then(|| app.clone());
+    let l = leases::add(kind, target, tab_app, owner, ttl, kind == Kind::Sim, &procs::table())?;
+    println!("leased {}", describe(&l));
     Ok(code)
+}
+
+/// The one new thing the command names: the app after `-a` or a `.app`
+/// path, a URL it passes, a udid it passes. `None` when it names none of
+/// them or more than one matches, since the rest could be anyone's.
+fn named(kind: Kind, cmd: &[String], new: &[(String, String)]) -> Option<String> {
+    let args = &cmd[1..];
+    let hits: Vec<&String> = new
+        .iter()
+        .filter(|(key, name)| match kind {
+            Kind::Window => {
+                let after_a = args.windows(2).filter(|p| p[0] == "-a").map(|p| p[1].as_str());
+                let bundles = args.iter().filter_map(|a| {
+                    let a = a.trim_end_matches('/').strip_suffix(".app")?;
+                    Some(a.rsplit('/').next().unwrap_or(a))
+                });
+                after_a.chain(bundles).any(|a| a.eq_ignore_ascii_case(name))
+            }
+            Kind::Tab => {
+                args.iter().any(|a| a.contains("://") && a.trim_end_matches('/') == name.trim_end_matches('/'))
+            }
+            Kind::Sim => args.iter().any(|a| a == key),
+            Kind::Process => false,
+        })
+        .map(|(key, _)| key)
+        .collect();
+    match hits.as_slice() {
+        [one] => Some((*one).clone()),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(s: &[&str]) -> Vec<String> {
+        s.iter().map(|x| x.to_string()).collect()
+    }
+
+    fn new(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs.iter().map(|(k, n)| (k.to_string(), n.to_string())).collect()
+    }
+
+    #[test]
+    fn root_is_never_a_reap_target() {
+        let e = accounts(Some("root")).unwrap_err().to_string();
+        assert!(e.contains("is root"), "{e}");
+    }
+
+    #[test]
+    fn lease_run_takes_only_what_the_command_names() {
+        // A person opened Notes while the agent opened TextEdit.
+        let apps = new(&[("901", "Notes"), ("902", "TextEdit")]);
+        assert_eq!(named(Kind::Window, &v(&["open", "-a", "TextEdit"]), &apps).as_deref(), Some("902"));
+        assert_eq!(named(Kind::Window, &v(&["open", "/Applications/TextEdit.app"]), &apps).as_deref(), Some("902"));
+        assert_eq!(named(Kind::Window, &v(&["open", "notes.txt"]), &apps), None);
+        let tabs = new(&[("11", "https://example.com/"), ("12", "https://mail.example.com/")]);
+        let cmd = v(&["open", "-a", "Helium", "https://example.com"]);
+        assert_eq!(named(Kind::Tab, &cmd, &tabs).as_deref(), Some("11"));
+        // Two new tabs on that URL: one may be someone else's.
+        let twins = new(&[("11", "https://example.com/"), ("13", "https://example.com")]);
+        assert_eq!(named(Kind::Tab, &cmd, &twins), None);
+        let sims = new(&[("AAA", "iPhone 17"), ("BBB", "iPad")]);
+        assert_eq!(named(Kind::Sim, &v(&["xcrun", "simctl", "boot", "BBB"]), &sims).as_deref(), Some("BBB"));
+        assert_eq!(named(Kind::Sim, &v(&["xcrun", "simctl", "boot", "iPhone 17"]), &sims), None);
+    }
 }

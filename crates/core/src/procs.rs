@@ -102,6 +102,32 @@ pub fn table() -> Vec<Row> {
     parse(&stat, &args, crate::paths::now_ms() / 1000)
 }
 
+/// The start of `pid` in microseconds since the epoch, read at this moment.
+/// With the pid it names one process: a reused pid starts later. `None`
+/// when no such process exists.
+#[cfg(target_os = "macos")]
+pub fn ident(pid: u32) -> Option<u64> {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+    let n = unsafe { libc::proc_pidinfo(pid as i32, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
+    (n == size).then(|| info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn ident(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // Field 22, counted after the parenthesised command name.
+    let ticks: u64 = stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()?;
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64;
+    Some(sysinfo::System::boot_time() * 1_000_000 + ticks * 1_000_000 / hz)
+}
+
+/// Sends `sig` to `pid` only while it is still the process `ident` names,
+/// checked right before the signal. False when it is gone or replaced.
+pub fn signal(pid: u32, ident: u64, sig: i32) -> bool {
+    self::ident(pid) == Some(ident) && unsafe { libc::kill(pid as i32, sig) } == 0
+}
+
 /// Environment and working directory of `pids`, where this account may read
 /// them: its own processes, or every process for root.
 pub fn details(pids: &[u32]) -> HashMap<u32, (BTreeMap<String, String>, Option<PathBuf>)> {
@@ -156,5 +182,15 @@ mod tests {
         assert_eq!(rows[1].tty.as_deref(), Some("ttys003"));
         assert_eq!(rows[1].start, 1_000_000 - 60);
         assert_eq!(rows[1].pgid, 85198);
+    }
+
+    #[test]
+    fn ident_names_one_process() {
+        let me = std::process::id();
+        let a = ident(me).unwrap();
+        assert_eq!(ident(me), Some(a));
+        assert!((a / 1_000_000).abs_diff(crate::paths::now_ms() / 1000) < 86_400 * 365);
+        assert!(!signal(me, a + 1, 0), "a different start must not be signalled");
+        assert!(signal(me, a, 0));
     }
 }

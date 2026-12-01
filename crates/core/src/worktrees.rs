@@ -95,6 +95,9 @@ pub struct Worktree {
     pub unique: Option<usize>,
     /// Merging it into `base` changes nothing: merged, squashed or empty.
     pub integrated: Option<bool>,
+    /// A detached HEAD that no branch, remote branch or tag contains:
+    /// removing the worktree would drop its only reference.
+    pub unreferenced: bool,
     pub in_use: Vec<String>,
     pub owner: Option<Owner>,
     pub last_activity: u64,
@@ -184,18 +187,24 @@ fn base_of(repo: &Path) -> Option<String> {
 }
 
 /// The T3 threads bound to a worktree, read from T3's own state. T3 keeps
-/// the binding in the thread payload; nothing here writes to it.
-pub fn t3_bindings() -> BTreeMap<PathBuf, Owner> {
+/// the binding in the thread payload; nothing here writes to it. `None` when
+/// T3 state exists but cannot be read, so who owns what is unknown.
+pub fn t3_bindings() -> Option<BTreeMap<PathBuf, Owner>> {
     let db = paths::home().join(".t3/userdata/statev2.sqlite");
     let mut out = BTreeMap::new();
     if !db.is_file() {
-        return out;
+        return Some(out);
     }
     let q = "select json_extract(payload_json,'$.worktreePath') as path, thread_id, title, archived_at, \
              json_extract(payload_json,'$.settledAt') as settled, updated_at from orchestration_v2_projection_threads \
              where deleted_at is null and json_extract(payload_json,'$.worktreePath') is not null";
-    let Ok(o) = Command::new("sqlite3").args(["-readonly", "-json"]).arg(&db).arg(q).output() else { return out };
-    let rows: Vec<serde_json::Value> = serde_json::from_slice(&o.stdout).unwrap_or_default();
+    let o = Command::new("sqlite3").args(["-readonly", "-json"]).arg(&db).arg(q).output().ok()?;
+    if !o.status.success() {
+        return None;
+    }
+    // sqlite3 prints nothing at all for an empty result.
+    let rows: Vec<serde_json::Value> =
+        if o.stdout.trim_ascii().is_empty() { vec![] } else { serde_json::from_slice(&o.stdout).ok()? };
     for r in rows {
         let s = |k: &str| r.get(k).and_then(|v| v.as_str()).map(String::from);
         let Some(path) = s("path") else { continue };
@@ -210,7 +219,7 @@ pub fn t3_bindings() -> BTreeMap<PathBuf, Owner> {
             },
         );
     }
-    out
+    Some(out)
 }
 
 /// Processes whose working directory sits inside a worktree.
@@ -248,6 +257,9 @@ fn regenerable(rel: &str) -> bool {
 
 pub struct Scan {
     pub bindings: BTreeMap<PathBuf, Owner>,
+    /// False when T3 state could not be read: any worktree may be a live
+    /// thread's, so none is removable.
+    pub owners_known: bool,
     pub cwds: Vec<(PathBuf, String)>,
     /// A worktree touched more recently than this is kept as possibly in use.
     pub min_idle_ms: u64,
@@ -255,7 +267,8 @@ pub struct Scan {
 
 impl Scan {
     pub fn gather(min_idle_ms: u64) -> Self {
-        Scan { bindings: t3_bindings(), cwds: cwds(), min_idle_ms }
+        let bindings = t3_bindings();
+        Scan { owners_known: bindings.is_some(), bindings: bindings.unwrap_or_default(), cwds: cwds(), min_idle_ms }
     }
 }
 
@@ -275,6 +288,7 @@ fn inspect(repo: &Path, base: Option<&str>, raw: Raw, main: bool, cx: &Scan) -> 
         base: base.map(String::from),
         unique: None,
         integrated: None,
+        unreferenced: false,
         in_use: vec![],
         owner: None,
         last_activity: 0,
@@ -304,6 +318,10 @@ fn inspect(repo: &Path, base: Option<&str>, raw: Raw, main: bool, cx: &Scan) -> 
             }
         } else {
             w.reasons.push("git status failed".into());
+        }
+        if w.branch.is_none() {
+            let refs = ["for-each-ref", "--count=1", "--contains", &w.head, "refs/heads", "refs/remotes", "refs/tags"];
+            w.unreferenced = git(repo, &refs).is_none_or(|o| o.trim().is_empty());
         }
         w.in_use = cx.cwds.iter().filter(|(c, _)| c.starts_with(&raw.path)).map(|(_, n)| n.clone()).take(5).collect();
         if let Some(b) = base {
@@ -340,6 +358,9 @@ fn verdict(w: &mut Worktree, cx: &Scan) -> Verdict {
     if !w.exists {
         return if w.reasons.is_empty() { Verdict::Prunable } else { Verdict::Keep };
     }
+    if !cx.owners_known {
+        w.reasons.push("T3 state unreadable, so a live thread may own it".into());
+    }
     match &w.owner {
         Some(Owner::T3 { title, archived: false, .. }) => w.reasons.push(format!("bound to T3 thread \"{title}\"")),
         Some(Owner::Meshtop(m)) => {
@@ -355,6 +376,9 @@ fn verdict(w: &mut Worktree, cx: &Scan) -> Verdict {
     }
     if !w.precious.is_empty() {
         w.reasons.push(format!("ignored files that are not build output: {}", w.precious.join(", ")));
+    }
+    if w.unreferenced {
+        w.reasons.push("detached HEAD that no branch or tag contains".into());
     }
     match (w.integrated, w.unique) {
         (Some(true), _) => {}
@@ -514,7 +538,7 @@ mod tests {
     }
 
     fn cx() -> Scan {
-        Scan { bindings: BTreeMap::new(), cwds: vec![], min_idle_ms: 0 }
+        Scan { bindings: BTreeMap::new(), owners_known: true, cwds: vec![], min_idle_ms: 0 }
     }
 
     fn find<'a>(all: &'a [Worktree], name: &str) -> &'a Worktree {
@@ -582,6 +606,38 @@ mod tests {
         assert_eq!(find(&all, "claimed").verdict, Verdict::Keep);
         assert_eq!(find(&all, "busy").verdict, Verdict::Keep);
         assert!(add(&repo, "noreason", "noreason", None, Marker::default()).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn unreadable_t3_state_keeps_every_worktree() {
+        let Some((root, repo)) = setup("unknown") else { return };
+        sh(&repo, &["worktree", "add", "-q", "-b", "done", root.join("repo-wt/done").to_str().unwrap()]);
+        assert_eq!(find(&inventory(std::slice::from_ref(&root), &cx()), "done").verdict, Verdict::Removable);
+        let c = Scan { owners_known: false, ..cx() };
+        let all = inventory(std::slice::from_ref(&root), &c);
+        assert_eq!(find(&all, "done").verdict, Verdict::Keep);
+        assert!(remove(find(&all, "done"), &c, false).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn detached_head_on_no_ref_is_kept_even_when_patch_equivalent() {
+        let Some((root, repo)) = setup("detached") else { return };
+        let det = root.join("repo-wt/det");
+        sh(&repo, &["worktree", "add", "-q", "--detach", det.to_str().unwrap()]);
+        sh(&repo, &["worktree", "add", "-q", "--detach", root.join("repo-wt/atmain").to_str().unwrap()]);
+        std::fs::write(det.join("b"), "1\n").unwrap();
+        sh(&det, &["add", "b"]);
+        sh(&det, &["commit", "-qm", "b on a detached head"]);
+        std::fs::write(repo.join("b"), "1\n").unwrap();
+        sh(&repo, &["add", "b"]);
+        sh(&repo, &["commit", "-qm", "same b on main"]);
+        let all = inventory(std::slice::from_ref(&root), &cx());
+        let d = find(&all, "det");
+        assert_eq!(d.verdict, Verdict::Keep, "{:?}", d.reasons);
+        assert!(d.unreferenced);
+        assert_eq!(find(&all, "atmain").verdict, Verdict::Removable, "{:?}", find(&all, "atmain").reasons);
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
