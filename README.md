@@ -216,39 +216,45 @@ State written before accounts were recorded still loads, without one.
 
 By default every account keeps its own state, and two people's agents never
 see each other's jobs or locks. To share the machine-wide part, an admin
-creates the shared dir once, owned by a group every person is in:
+creates the shared dir once: root's, writable by root alone, with three
+sticky subdirs a group of every person can write into:
 
 ```
-sudo mkdir -p "/Library/Application Support/meshtop"     # /var/lib/meshtop on Linux
-sudo chgrp staff "/Library/Application Support/meshtop"  # a group of all users
-sudo chmod 2775 "/Library/Application Support/meshtop"
+D="/Library/Application Support/meshtop"                 # /var/lib/meshtop on Linux
+sudo mkdir -p "$D/locks" "$D/jobs" "$D/holds"
+sudo chown root:staff "$D" "$D/locks" "$D/jobs" "$D/holds"  # staff: a group of all users
+sudo chmod 755 "$D"
+sudo chmod 1775 "$D/locks" "$D/jobs" "$D/holds"
 ```
 
-meshtop uses it as soon as it exists. `MESHTOP_SHARED=/some/dir` picks
-another one, and `MESHTOP_SHARED=` (set, empty) turns sharing off. Inside it,
-dirs are made group writable and setgid, files group writable. `locks/` and
-`jobs/` are also sticky, so only the account that made a lock file or index
-entry can replace it, and nothing in the shared dir is opened through a
-symlink:
+meshtop checks this layout every time it opens the shared dir. If the dir
+or a subdir is not root's, the top dir is group or world writable, or a
+subdir is not sticky, it prints one warning and keeps everything per
+account. `MESHTOP_SHARED=/some/dir` picks another dir (held to the same
+rules), and `MESHTOP_SHARED=` (set, empty) turns sharing off. Each account
+writes only its own files there, mode 0644, never through a symlink, and
+the sticky bit stops anyone but their owner (or root) replacing them:
 
 | In the shared dir | Stays per account |
 |---|---|
 | resource locks (`job start --lock`): one account's lock stops the other's job | `serve-token` and every other secret |
-| holds (`hosts hold`) | job logs, `job.json`, notifications |
-| the host probe cache, so the machine probes once for everyone | skills, memory views, deliveries |
-| the job index: each job published as `jobs/<uid>.<id>.json` with a lock beside it | leases, the reaper's own state |
+| holds (`hosts hold`), one file per account; an account releases only its own | job logs, `job.json`, notifications |
+| the job index: each job published as `jobs/<uid>.<id>.json` with a lock beside it | the host probe cache, leases, the reaper's own state |
 
-An index entry holds status only (id, owner label, account, pids, times,
-outcome); the command, its environment, cwd, locks and notify URL stay in the
-account's own `job.json`. An entry counts only when the file's owner is the
-account its name and record give. Every account lists every job, with its
-owner and state; a running job is
-told apart from a lost one by the lock beside its index entry, which the
-supervisor holds. A job's log stays in its account's state dir, readable by
-others only if that account's permissions allow it. `job cancel` on another
-account's job is refused unless run as root, which runs the cancel as that
-account against its own `job.json`, and signals the job only while its pid
-still has the start time recorded at spawn.
+An index entry holds status only (id, owner label, pids, times, and the
+outcome as succeeded, failed with its exit code, blocked or lost, never error
+text); the command, its environment, cwd, locks and notify URL stay in the
+account's own `job.json`. An entry or hold counts only when the account that
+owns the file is the one its name gives, and the account shown is resolved
+from that owner, never read from the file. Every account lists every job,
+with its owner and state; a running job is told apart from a lost one by the
+lock beside its index entry, which the supervisor holds. A job's log stays in
+its account's state dir, readable by others only if that account's
+permissions allow it. `job cancel` on another account's job is refused unless
+run as root, which runs the cancel as that account against its own
+`job.json`. The cancel signals the job only while its pid still has the start
+time recorded at spawn, or, for a job an older meshtop started, while it is
+the child of its live supervisor.
 
 ### `meshtop who`
 
@@ -293,7 +299,7 @@ would forget: job e1504g-untangle bash -c ... | ana: ana@macbook | lost 19d ago,
 
 | Class | Found by | `--apply` does |
 |---|---|---|
-| orphan | a process reparented to launchd (or init) whose process group leader is gone and whose environment names the agent session that started it (`CLAUDE_PID`, `T3CODE_THREAD_ID`), now over. An agent-shaped process without that (an MCP server command line, a headless Chromium on a temp profile, a Playwright driver, a cwd in an agent dir) is reported only | TERM to it and its descendants that pass the same checks, KILL to what is left after 10s |
+| orphan | a process reparented to launchd (or init) whose process group leader is gone and whose environment names the agent session that started it (`CLAUDE_PID`, `T3CODE_THREAD_ID`), now over. An agent-shaped process without that (an MCP server command line, a headless Chromium on a temp profile, a Playwright driver, a cwd in an agent dir) is reported only | TERM to it and to each descendant whose own environment names a finished session, or names none and started after its parent; a descendant with an unknown session, an unreadable environment or an earlier start is left out with its subtree. KILL to what is left after 10s |
 | worktree | `worktrees list` rules: clean, integrated, idle `--min-idle-hours` (24), no process inside, owner gone; a T3 thread settled or archived past the grace period stops counting as an owner | `git worktree remove` after a fresh re-check, never forced, branch kept |
 | lease | a lease whose ttl passed, or whose owner (T3 thread, else pid) has been gone for the grace period | quit the app or close the window, close the tab, shut down the simulator, TERM then KILL the process |
 | leftover | an app an orphaned agent process started directly, a window app launched during a run of a T3 thread that is now over, a booted simulator with no Simulator.app and no process naming it | nothing, unless `--include-unleased`: quit, or `simctl shutdown` |
@@ -333,9 +339,13 @@ runs). That is why it reports by default.
   a process inside, or a live owner, or any worktree while T3 state cannot be
   read: it is only ever reported. Owners and working directories are read
   again right before removal;
-- a pid that was reused between the scan and the action, or during the wait
-  between TERM and KILL: every pid is pinned to its start time to the
-  microsecond and checked again right before each signal.
+- a pid that was reused between the scan (or the lease) and the action, or
+  during the wait between TERM and KILL: every pid carries its start time to
+  the microsecond from discovery or lease creation, compared exactly right
+  before each signal. A signal refused for any reason but the process being
+  gone keeps the lease and is reported;
+- the registration of a missing worktree whose detached HEAD no branch or
+  tag contains.
 
 A dry run writes only observations: the first-seen times and when a lease's
 owner was first seen gone.
@@ -398,8 +408,8 @@ is settled or archived for the grace period. With only a pid, it goes once
 that process has been gone for the grace period. `--ttl` closes it then
 regardless. `lease run` takes only what the command opened and names: the
 app after `open -a` or a `.app` path, a new tab with the URL it passes, a
-simulator whose udid it passes. Something that appeared meanwhile without
-being named (or two matches) is listed and not leased, since a person or
+simulator whose udid it passes, and only when the command exits 0. Something
+that appeared meanwhile without being named (or two matches) is listed and not leased, since a person or
 another agent may have opened it. A simulator lease made with `lease add` is
 only shut down with `--booted`. A window is closed politely: the app is asked to quit (it
 may refuse over unsaved work; `reap --force` force quits), a `<pid>:<title>`
