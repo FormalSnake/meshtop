@@ -67,6 +67,9 @@ pub struct Hold {
     /// Unix ms; `None` until released.
     pub until: Option<u64>,
     pub created: u64,
+    /// The account that placed it.
+    #[serde(default)]
+    pub user: Option<crate::users::User>,
 }
 
 fn holds_path() -> std::path::PathBuf {
@@ -91,6 +94,7 @@ pub fn hold(host: &str, reason: &str, hours: Option<f64>) -> Result<()> {
         reason: reason.into(),
         until: hours.map(|h| now + (h * 3_600_000.0) as u64),
         created: now,
+        user: Some(crate::users::current()),
     });
     paths::write_json(&holds_path(), &all)
 }
@@ -850,7 +854,7 @@ mod tests {
         let c = cache(0, vec![mp("linux", "g815", Reach::Ready, "linux via g815"), mp("windows", "windows", Reach::Unreachable, "timed out")]);
         let s = status_from("g815", &g815(), &c, MIN, &[]);
         assert_eq!(pick(std::slice::from_ref(&s), "builder", true).unwrap().name, "g815");
-        let hold = Hold { host: "g815".into(), reason: "gaming".into(), until: None, created: 0 };
+        let hold = Hold { host: "g815".into(), reason: "gaming".into(), until: None, created: 0, user: None };
         let held = status_from("g815", &g815(), &c, MIN, &[hold]);
         assert!(pick(std::slice::from_ref(&held), "builder", true).is_err());
         assert!(held.eligible.is_empty());

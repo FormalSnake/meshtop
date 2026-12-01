@@ -11,5 +11,6 @@ pub mod skills;
 pub mod source;
 pub mod topo;
 pub mod usage;
+pub mod users;
 pub mod deliver;
 pub mod worktrees;

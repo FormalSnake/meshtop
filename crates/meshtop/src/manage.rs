@@ -124,7 +124,7 @@ fn print_host(s: &hosts::HostStatus) {
         println!("         restricted {}", s.restrictions.join(", "));
     }
     if let Some(h) = &s.hold {
-        println!("         held: {}", h.reason);
+        println!("         held: {}{}", h.reason, h.user.as_ref().map(|u| format!(" (by {u})")).unwrap_or_default());
     }
 }
 
@@ -762,7 +762,8 @@ fn state_code(s: &jobs::Status) -> i32 {
 
 fn print_status(s: &jobs::Status) {
     let code = s.outcome.as_ref().and_then(|o| o.code).map(|c| format!(" exit {c}")).unwrap_or_default();
-    println!("{} {:?}{code} on {} (owner {}, {} ago)", s.id, s.state, s.record.host, s.record.spec.owner, ago(s.record.created));
+    let account = s.record.user.as_ref().map(|u| format!(", account {u}")).unwrap_or_default();
+    println!("{} {:?}{code} on {} (owner {}{account}, {} ago)", s.id, s.state, s.record.host, s.record.spec.owner, ago(s.record.created));
     println!("  {}", s.record.spec.cmd.join(" "));
     if let Some(q) = s.quiet_ms
         && q > 60_000 {
@@ -1074,7 +1075,7 @@ pub fn worktrees_cmd(cmd: WorktreesCmd) -> Result<i32> {
         }
         WorktreesCmd::Add { repo, name, branch, base, reason, owner, task } => {
             let owner = owner.or_else(|| std::env::var("USER").ok()).unwrap_or_default();
-            let marker = worktrees::Marker { owner, task, reason, created: 0 };
+            let marker = worktrees::Marker { owner, task, reason, created: 0, user: None };
             let path = worktrees::add(&repo, &name, branch.as_deref().unwrap_or(&name), base.as_deref(), marker)?;
             println!("{}", path.display());
             Ok(0)

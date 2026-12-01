@@ -1,4 +1,4 @@
-mod agents;
+pub mod agents;
 mod battery;
 mod conns;
 mod gpu;
@@ -114,7 +114,8 @@ impl Collector {
         self.storage(&mut snap);
         self.temperatures(&mut snap);
         self.processes(&mut snap);
-        snap.agents = agents::read(self.herdr.as_deref(), &self.sys);
+        let names = self.users.list().iter().map(|u| (**u.id(), u.name().to_string())).collect();
+        snap.agents = agents::read(self.herdr.as_deref(), &self.sys, &names);
         snap.conns = conns::read(&self.sys);
         // A connection to one of our own addresses never leaves the machine.
         snap.conns.retain(|c| !snap.addrs.contains(&c.remote));
@@ -200,7 +201,8 @@ impl Collector {
                     }
                 }
             }
-            procs.push(Proc { pid: pid.as_u32(), name, user, cpu: p.cpu_usage(), mem: p.memory(), cmd });
+            let uid = p.user_id().map(|u| **u);
+            procs.push(Proc { pid: pid.as_u32(), name, user, uid, cpu: p.cpu_usage(), mem: p.memory(), cmd });
         }
 
         let mut by_label: Vec<Activity> = Vec::new();

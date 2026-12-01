@@ -88,6 +88,8 @@ pub struct Proc {
     pub pid: u32,
     pub name: String,
     pub user: String,
+    #[serde(default)]
+    pub uid: Option<u32>,
     pub cpu: f32,
     pub mem: u64,
     pub cmd: String,
@@ -126,4 +128,12 @@ pub struct Agent {
     pub cpu: f32,
     pub mem: u64,
     pub herdr: bool,
+    /// The agent's process, when one was matched.
+    #[serde(default)]
+    pub pid: Option<u32>,
+    /// The account it runs as.
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub uid: Option<u32>,
 }

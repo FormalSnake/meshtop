@@ -89,6 +89,10 @@ pub struct Record {
     pub supervisor_pid: Option<u32>,
     pub pid: Option<u32>,
     pub started: Option<u64>,
+    /// The account that started it; absent in jobs from before accounts
+    /// were recorded.
+    #[serde(default)]
+    pub user: Option<crate::users::User>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -271,6 +275,7 @@ pub fn start(mut spec: Spec, exe: &Path) -> Result<Status> {
         supervisor_pid: None,
         pid: None,
         started: None,
+        user: Some(crate::users::current()),
     };
     paths::write_json(&d.join("job.json"), &record)?;
     let log = OpenOptions::new().create(true).append(true).open(d.join("log"))?;
@@ -342,7 +347,9 @@ pub fn supervise(id: &str) -> Result<()> {
                 error: Some(format!("lock {name:?} is held by {}", holder.trim())),
             });
         }
-        paths::write_atomic(&path.with_extension("owner"), format!("{id} ({})", record.spec.owner).as_bytes())?;
+        let account = record.user.clone().unwrap_or_else(crate::users::current);
+        let holder = format!("{id} ({}, account {} uid {})", record.spec.owner, account.name, account.uid);
+        paths::write_atomic(&path.with_extension("owner"), holder.as_bytes())?;
         held_locks.push(f);
     }
 
@@ -629,6 +636,7 @@ mod tests {
             supervisor_pid: None,
             pid: None,
             started: None,
+            user: None,
         };
         paths::write_json(&d.join("job.json"), &record).unwrap();
         let id = spec.id.clone();
@@ -697,12 +705,22 @@ mod tests {
                 supervisor_pid: Some(1),
                 pid: Some(1),
                 started: Some(paths::now_ms() - 60_000),
+                user: None,
             };
             paths::write_json(&d.join("job.json"), &record).unwrap();
             let s = status("gone").unwrap();
             assert_eq!(s.state, State::Lost);
             assert!(s.outcome.is_none());
         })
+    }
+
+    #[test]
+    fn records_from_before_accounts_still_load() {
+        let r: Record = serde_json::from_str(
+            r#"{"id":"x","cmd":["true"],"cwd":null,"owner":"kyan@mac","notify":null,"host":"mac","created":1,"boot":2,"supervisor_pid":null,"pid":null,"started":null}"#,
+        )
+        .unwrap();
+        assert!(r.user.is_none());
     }
 
     #[test]

@@ -29,6 +29,9 @@ pub struct Marker {
     pub task: Option<String>,
     pub reason: String,
     pub created: u64,
+    /// The account that made the worktree.
+    #[serde(default)]
+    pub user: Option<crate::users::User>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -424,7 +427,7 @@ pub fn add(repo: &Path, name: &str, branch: &str, base: Option<&str>, marker: Ma
         bail!("git worktree add: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
     let gd = gitdir(&path).context("new worktree has no git dir")?;
-    paths::write_json(&gd.join("meshtop.json"), &Marker { created: paths::now_ms(), ..marker })?;
+    paths::write_json(&gd.join("meshtop.json"), &Marker { created: paths::now_ms(), user: Some(crate::users::current()), ..marker })?;
     Ok(path)
 }
 
