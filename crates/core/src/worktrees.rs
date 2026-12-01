@@ -192,8 +192,10 @@ fn base_of(repo: &Path) -> Option<String> {
 pub fn t3_bindings() -> Option<BTreeMap<PathBuf, Owner>> {
     let db = paths::home().join(".t3/userdata/statev2.sqlite");
     let mut out = BTreeMap::new();
-    if !db.is_file() {
-        return Some(out);
+    match std::fs::metadata(&db) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(out),
+        Err(_) => return None,
+        Ok(_) => {}
     }
     let q = "select json_extract(payload_json,'$.worktreePath') as path, thread_id, title, archived_at, \
              json_extract(payload_json,'$.settledAt') as settled, updated_at from orchestration_v2_projection_threads \
@@ -296,6 +298,12 @@ fn inspect(repo: &Path, base: Option<&str>, raw: Raw, main: bool, cx: &Scan) -> 
         reasons: vec![],
     };
     w.owner = cx.bindings.get(&raw.path).cloned();
+    // Checked for a missing checkout too: pruning its registration drops
+    // the only reference to a detached HEAD as surely as removing it.
+    if w.branch.is_none() {
+        let refs = ["for-each-ref", "--count=1", "--contains", &w.head, "refs/heads", "refs/remotes", "refs/tags"];
+        w.unreferenced = git(repo, &refs).is_none_or(|o| o.trim().is_empty());
+    }
     if exists {
         if let Some(gd) = gitdir(&raw.path) {
             if w.owner.is_none() {
@@ -318,10 +326,6 @@ fn inspect(repo: &Path, base: Option<&str>, raw: Raw, main: bool, cx: &Scan) -> 
             }
         } else {
             w.reasons.push("git status failed".into());
-        }
-        if w.branch.is_none() {
-            let refs = ["for-each-ref", "--count=1", "--contains", &w.head, "refs/heads", "refs/remotes", "refs/tags"];
-            w.unreferenced = git(repo, &refs).is_none_or(|o| o.trim().is_empty());
         }
         w.in_use = cx.cwds.iter().filter(|(c, _)| c.starts_with(&raw.path)).map(|(_, n)| n.clone()).take(5).collect();
         if let Some(b) = base {
@@ -355,6 +359,9 @@ fn verdict(w: &mut Worktree, cx: &Scan) -> Verdict {
     if let Some(l) = &w.locked {
         w.reasons.push(format!("locked: {l}"));
     }
+    if w.unreferenced {
+        w.reasons.push("detached HEAD that no branch or tag contains".into());
+    }
     if !w.exists {
         return if w.reasons.is_empty() { Verdict::Prunable } else { Verdict::Keep };
     }
@@ -376,9 +383,6 @@ fn verdict(w: &mut Worktree, cx: &Scan) -> Verdict {
     }
     if !w.precious.is_empty() {
         w.reasons.push(format!("ignored files that are not build output: {}", w.precious.join(", ")));
-    }
-    if w.unreferenced {
-        w.reasons.push("detached HEAD that no branch or tag contains".into());
     }
     match (w.integrated, w.unique) {
         (Some(true), _) => {}
@@ -638,6 +642,11 @@ mod tests {
         assert_eq!(d.verdict, Verdict::Keep, "{:?}", d.reasons);
         assert!(d.unreferenced);
         assert_eq!(find(&all, "atmain").verdict, Verdict::Removable, "{:?}", find(&all, "atmain").reasons);
+        // Gone from disk, its registration is still the commit's only ref.
+        std::fs::remove_dir_all(&det).unwrap();
+        let all = inventory(std::slice::from_ref(&root), &cx());
+        assert_eq!(find(&all, "det").verdict, Verdict::Keep, "{:?}", find(&all, "det").reasons);
+        assert!(remove(find(&all, "det"), &cx(), false).is_err());
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

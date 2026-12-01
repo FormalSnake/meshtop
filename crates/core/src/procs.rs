@@ -20,6 +20,9 @@ pub struct Row {
     pub tty: Option<String>,
     /// Unix seconds, to the second.
     pub start: u64,
+    /// `ident` at the time of the listing, when it could be read.
+    #[serde(skip)]
+    pub ident: Option<u64>,
     pub rss_kb: u64,
     pub cpu: f32,
     /// The executable's file name, e.g. `claude`.
@@ -79,6 +82,7 @@ pub fn parse(stat: &str, args: &str, now_s: u64) -> Vec<Row> {
             uid: uid as u32,
             tty,
             start: now_s.saturating_sub(etime),
+            ident: None,
             rss_kb: rss,
             cpu,
             name: comm.rsplit('/').next().unwrap_or(&comm).to_string(),
@@ -99,7 +103,12 @@ pub fn table() -> Vec<Row> {
     };
     let stat = ps("pid=,ppid=,pgid=,uid=,rss=,%cpu=,etime=,tty=,comm=");
     let args = ps("pid=,args=");
-    parse(&stat, &args, crate::paths::now_ms() / 1000)
+    let mut rows = parse(&stat, &args, crate::paths::now_ms() / 1000);
+    for r in &mut rows {
+        // A pid reused between `ps` and this read starts later than listed.
+        r.ident = ident(r.pid).filter(|i| (i / 1_000_000).abs_diff(r.start) <= 2);
+    }
+    rows
 }
 
 /// The start of `pid` in microseconds since the epoch, read at this moment.
@@ -123,9 +132,19 @@ pub fn ident(pid: u32) -> Option<u64> {
 }
 
 /// Sends `sig` to `pid` only while it is still the process `ident` names,
-/// checked right before the signal. False when it is gone or replaced.
-pub fn signal(pid: u32, ident: u64, sig: i32) -> bool {
-    self::ident(pid) == Some(ident) && unsafe { libc::kill(pid as i32, sig) } == 0
+/// checked right before the signal. `Ok(false)` when it is gone or
+/// replaced; any other failure, such as EPERM, is an error.
+pub fn signal(pid: u32, ident: u64, sig: i32) -> std::io::Result<bool> {
+    if self::ident(pid) != Some(ident) {
+        return Ok(false);
+    }
+    if unsafe { libc::kill(pid as i32, sig) } == 0 {
+        return Ok(true);
+    }
+    match std::io::Error::last_os_error() {
+        e if e.raw_os_error() == Some(libc::ESRCH) => Ok(false),
+        e => Err(e),
+    }
 }
 
 /// Environment and working directory of `pids`, where this account may read
@@ -190,7 +209,13 @@ mod tests {
         let a = ident(me).unwrap();
         assert_eq!(ident(me), Some(a));
         assert!((a / 1_000_000).abs_diff(crate::paths::now_ms() / 1000) < 86_400 * 365);
-        assert!(!signal(me, a + 1, 0), "a different start must not be signalled");
-        assert!(signal(me, a, 0));
+        assert!(!signal(me, a + 1, 0).unwrap(), "a different start must not be signalled");
+        assert!(signal(me, a, 0).unwrap());
+        // launchd or init: not ours to signal, and not gone either.
+        if crate::users::uid() != 0
+            && let Some(i) = ident(1)
+        {
+            assert!(signal(1, i, 0).is_err());
+        }
     }
 }

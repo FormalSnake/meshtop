@@ -322,7 +322,7 @@ pub fn lease_cmd(cmd: LeaseCmd) -> Result<i32> {
                 None => leases::default_owner(&ps),
             };
             let ttl = ttl.map(|t| leases::parse_duration(&t)).transpose()?;
-            let l = leases::add(kind.parse()?, target, app, owner, ttl, booted, &ps)?;
+            let l = leases::add(kind.parse()?, target, app, owner, ttl, booted)?;
             if json {
                 print_json(&l)?
             } else {
@@ -367,7 +367,7 @@ fn run(
         bail!("no agent process above this one; pass --owner <t3 thread id | pid> or --ttl");
     }
     if kind == Kind::Process {
-        paths::create_dir_all(&leases::dir())?;
+        std::fs::create_dir_all(leases::dir())?;
         let log = leases::dir().join(format!("{}.log", jobs::new_id(&cmd)));
         let out = std::fs::File::create(&log)?;
         let mut c = Command::new(&cmd[0]);
@@ -384,7 +384,7 @@ fn run(
         let child = c.spawn().with_context(|| format!("starting {}", cmd[0]))?;
         let pid = child.id();
         std::thread::sleep(Duration::from_millis(100));
-        let l = leases::add(Kind::Process, pid.to_string(), None, owner, ttl, false, &procs::table())?;
+        let l = leases::add(Kind::Process, pid.to_string(), None, owner, ttl, false)?;
         let named = leases::dir().join(format!("{}.log", l.id));
         std::fs::rename(&log, &named)?;
         println!("leased {} (log {})", describe(&l), named.display());
@@ -403,6 +403,12 @@ fn run(
     let before: HashSet<String> = snapshot()?.into_iter().map(|(k, _)| k).collect();
     let status = Command::new(&cmd[0]).args(&cmd[1..]).status().with_context(|| format!("running {}", cmd[0]))?;
     let code = status.code().unwrap_or(1);
+    // A failed command opened nothing: anything it names that appeared was
+    // opened by someone else meanwhile, e.g. a simulator another caller booted.
+    if code != 0 {
+        eprintln!("the command failed (exit {code}); nothing leased");
+        return Ok(code);
+    }
     let deadline = Instant::now() + Duration::from_secs(wait);
     let (new, target) = loop {
         let new: Vec<(String, String)> = snapshot()?.into_iter().filter(|(k, _)| !before.contains(k)).collect();
@@ -422,10 +428,10 @@ fn run(
                 list.join(", ")
             );
         }
-        return Ok(if code == 0 { 1 } else { code });
+        return Ok(1);
     };
     let tab_app = (kind == Kind::Tab).then(|| app.clone());
-    let l = leases::add(kind, target, tab_app, owner, ttl, kind == Kind::Sim, &procs::table())?;
+    let l = leases::add(kind, target, tab_app, owner, ttl, kind == Kind::Sim)?;
     println!("leased {}", describe(&l));
     Ok(code)
 }

@@ -52,19 +52,19 @@ pub enum Class {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Action {
     None,
-    /// TERM, then KILL after a timeout. Each pid with its start, so a pid
-    /// reused since the scan is left alone.
+    /// TERM, then KILL after a timeout. Each pid with its `procs::ident`
+    /// from discovery, so a pid reused since is left alone.
     Terminate {
         pids: Vec<(u32, u64)>,
     },
     /// Ask the app to quit; force quit only with `--force`.
     Quit {
         pid: u32,
-        start: u64,
+        ident: u64,
     },
     CloseWindow {
         pid: u32,
-        start: u64,
+        ident: u64,
         title: String,
     },
     CloseTab {
@@ -314,12 +314,27 @@ pub fn orphans(w: &World, o: &Options) -> (Vec<Finding>, HashMap<String, u64>) {
             continue;
         }
         let first = *w.seen.get(&key(r)).unwrap_or(&w.now_ms);
-        let mut pids = vec![(r.pid, r.start)];
-        let mut stack = children.get(&r.pid).cloned().unwrap_or_default();
-        while let Some(c) = stack.pop() {
-            if let Some(cr) = by_pid.get(&c).filter(|cr| !protected(cr)) {
-                pids.push((cr.pid, cr.start));
-                stack.extend(children.get(&c).cloned().unwrap_or_default());
+        // A descendant goes with the orphan only on the same positive test:
+        // its own environment names a finished session, or it names none
+        // and started after its parent, so it inherited the orphan's. Any
+        // other (unreadable environment or start, unknown session) is left
+        // out with its subtree.
+        let goes = |cr: &Row, parent_start: u64| {
+            !protected(cr)
+                && cr.ident.is_some()
+                && w.env.contains_key(&cr.pid)
+                && match evidence(w, cr) {
+                    ev if ev.agent_pid.is_none() && ev.thread.is_none() => cr.start >= parent_start,
+                    ev => matches!(session(w, cr, &ev), Session::Gone { .. }),
+                }
+        };
+        let mut pids = Vec::from_iter(r.ident.map(|i| (r.pid, i)));
+        let kids = |p: u32, start: u64| children.get(&p).into_iter().flatten().map(move |c| (*c, start));
+        let mut stack: Vec<(u32, u64)> = kids(r.pid, r.start).collect();
+        while let Some((c, parent_start)) = stack.pop() {
+            if let Some(cr) = by_pid.get(&c).filter(|cr| goes(cr, parent_start)) {
+                pids.push((cr.pid, cr.ident.unwrap_or_default()));
+                stack.extend(kids(c, cr.start));
             }
         }
         let app = r.comm.contains(".app/Contents/MacOS/") || r.args.contains(".app/Contents/MacOS/");
@@ -352,10 +367,11 @@ pub fn orphans(w: &World, o: &Options) -> (Vec<Finding>, HashMap<String, u64>) {
                     f.reason = format!("{signs}; first seen orphaned now, grace {}m", o.grace_ms / 60_000);
                 } else if gone_for < o.grace_ms {
                     f.reason = format!("{signs}; orphaned {}, grace {}m", ago(w.now_ms, since), o.grace_ms / 60_000);
-                } else {
+                } else if let Some(ident) = r.ident {
                     f.reason = format!("{signs}; orphaned since {}{extra}", ago(w.now_ms, since));
-                    f.action =
-                        if app { Action::Quit { pid: r.pid, start: r.start } } else { Action::Terminate { pids } };
+                    f.action = if app { Action::Quit { pid: r.pid, ident } } else { Action::Terminate { pids } };
+                } else {
+                    f.reason = format!("{signs}; orphaned since {}, start time unreadable, kept", ago(w.now_ms, since));
                 }
             }
         }
@@ -431,11 +447,16 @@ pub fn lease_findings(
             }
             continue;
         }
-        let start = l.target_start.unwrap_or(0);
-        f.action = match (l.kind, l.pid(), l.window_title()) {
-            (Kind::Window, Some(pid), Some(title)) => Action::CloseWindow { pid, start, title: title.into() },
-            (Kind::Window, Some(pid), None) => Action::Quit { pid, start },
-            (Kind::Process, Some(pid), _) => Action::Terminate { pids: vec![(pid, start)] },
+        f.action = match (l.kind, l.pid(), l.window_title(), l.target_ident) {
+            (Kind::Window | Kind::Process, _, _, None) => {
+                f.reason.push_str("; no process identity recorded, release it by hand");
+                Action::None
+            }
+            (Kind::Window, Some(pid), Some(title), Some(ident)) => {
+                Action::CloseWindow { pid, ident, title: title.into() }
+            }
+            (Kind::Window, Some(pid), None, Some(ident)) => Action::Quit { pid, ident },
+            (Kind::Process, Some(pid), _, Some(ident)) => Action::Terminate { pids: vec![(pid, ident)] },
             (Kind::Tab, ..) => {
                 Action::CloseTab { app: l.app.clone().unwrap_or_else(|| "Helium".into()), tab: l.target.clone() }
             }
@@ -579,6 +600,7 @@ pub fn leftovers(
             continue;
         }
         let Some(r) = w.procs.iter().find(|r| r.pid == *pid && r.uid == w.uid) else { continue };
+        let Some(ident) = r.ident else { continue };
         let at = r.start * 1000;
         // Login items and apps macOS opens itself are nobody's leftovers.
         if at < w.boot_ms + 10 * 60_000 || r.comm.starts_with("/System/") {
@@ -602,7 +624,7 @@ pub fn leftovers(
             name.clone(),
             format!("T3 thread \"{}\" {:?} {}", th.title, th.phase, ago(w.now_ms, th.since)).to_lowercase(),
             format!("window app launched {} during a run of that thread", ago(w.now_ms, at)),
-            Action::Quit { pid: *pid, start: r.start },
+            Action::Quit { pid: *pid, ident },
         ));
     }
     out
@@ -737,9 +759,8 @@ pub fn lease_targets(ls: &[Lease], procs: &[Row]) -> HashMap<String, bool> {
     let mut tabs: HashMap<String, Option<HashSet<String>>> = HashMap::new();
     ls.iter()
         .map(|l| {
-            let alive = |pid: u32| {
-                procs.iter().any(|r| r.pid == pid && l.target_start.is_none_or(|s| r.start.abs_diff(s) <= 2))
-            };
+            let alive =
+                |pid: u32| procs.iter().any(|r| r.pid == pid && l.target_ident.is_none_or(|i| r.ident == Some(i)));
             let present = match l.kind {
                 Kind::Window | Kind::Process => l.pid().is_some_and(alive),
                 Kind::Sim => sims.as_ref().is_none_or(|s| s.contains(&l.target)),
@@ -759,27 +780,22 @@ pub fn lease_targets(ls: &[Lease], procs: &[Row]) -> HashMap<String, bool> {
 
 // ---- acting --------------------------------------------------------------
 
-/// Carries out one finding's action. Each pid is pinned to its precise
-/// start (`procs::ident`) when it still matches the start the scan saw, and
-/// re-checked against it before every signal. Worktrees are judged again on
-/// T3 state and working directories read right now.
+/// Carries out one finding's action. Each pid carries the exact
+/// `procs::ident` from discovery or lease creation, checked again right
+/// before every signal. Worktrees are judged again on T3 state and working
+/// directories read right now.
 pub fn apply(f: &Finding, force: bool, o: &Options) -> Result<String> {
-    let ident =
-        |pid: u32, start: u64| crate::procs::ident(pid).filter(|i| start == 0 || (i / 1_000_000).abs_diff(start) <= 2);
     let out = match &f.action {
         Action::None => return Ok("nothing to do".into()),
-        Action::Terminate { pids } => {
-            let live: Vec<(u32, u64)> = pids.iter().filter_map(|(p, s)| Some((*p, ident(*p, *s)?))).collect();
-            if live.is_empty() { "already gone".into() } else { leases::terminate(&live, Duration::from_secs(10))? }
+        Action::Terminate { pids } => leases::terminate(pids, Duration::from_secs(10))?,
+        Action::Quit { pid, ident } => leases::quit_app(*pid, *ident, force)?,
+        Action::CloseWindow { pid, ident, title } => {
+            if crate::procs::ident(*pid) == Some(*ident) {
+                leases::close_window(*pid, title)?
+            } else {
+                "already gone".into()
+            }
         }
-        Action::Quit { pid, start } => match ident(*pid, *start) {
-            Some(i) => leases::quit_app(*pid, i, force)?,
-            None => "already gone".into(),
-        },
-        Action::CloseWindow { pid, start, title } => match ident(*pid, *start) {
-            Some(_) => leases::close_window(*pid, title)?,
-            None => "already gone".into(),
-        },
         Action::CloseTab { app, tab } => leases::close_tab(app, tab)?,
         Action::ShutdownSim { udid } => leases::shutdown_sim(udid)?,
         Action::RemoveWorktree { repo, path } | Action::PruneWorktree { repo, path } => {
@@ -826,6 +842,7 @@ mod tests {
             pgid,
             uid: UID,
             start: NOW / 1000 - 7200,
+            ident: Some((NOW / 1000 - 7200) * 1_000_000 + u64::from(pid)),
             name: name.into(),
             comm: name.into(),
             args: args.into(),
@@ -882,6 +899,13 @@ mod tests {
             Row { uid: 502, ..row(706, 702, 690, "node", "node other.js") },
             row(707, 702, 707, "redis-server", "redis-server"),
             row(708, 707, 707, "redis-check", "redis-check"),
+            // Also left out: a session this T3 does not know, a process
+            // older than its parent (reparented into the tree), one whose
+            // environment could not be read, and what runs below each.
+            row(712, 702, 690, "node", "node unknown.js"),
+            row(713, 712, 690, "node", "node below-unknown.js"),
+            Row { start: NOW / 1000 - 9000, ..row(714, 702, 690, "node", "node older.js") },
+            row(715, 702, 690, "node", "node unread.js"),
             // A person's detached Playwright driver: agent-shaped command
             // line, no agent session in its environment.
             row(750, 1, 749, "node", "node /opt/playwright-core/cli.js run-driver"),
@@ -906,6 +930,10 @@ mod tests {
                 (730, env(&[("CLAUDE_PID", "729"), ("T3CODE_THREAD_ID", "fresh")])),
                 (760, env(&[("CLAUDE_PID", "759")])),
                 (705, env(&[("CLAUDE_PID", "600")])),
+                (703, env(&[])),
+                (712, env(&[("CLAUDE_PID", "719"), ("T3CODE_THREAD_ID", "elsewhere")])),
+                (713, env(&[])),
+                (714, env(&[])),
             ]),
             services: HashSet::from([800, 500]),
             job_pids: HashSet::from([802, 803]),
@@ -926,7 +954,8 @@ mod tests {
     fn dead_session_past_grace_is_reaped_with_its_children() {
         let (f, _) = orphans(&world(), &Options::default());
         let dev = by_target(&f, 702).unwrap();
-        assert_eq!(dev.action, Action::Terminate { pids: vec![(702, NOW / 1000 - 7200), (703, NOW / 1000 - 7200)] });
+        let ident = |pid: u64| (NOW / 1000 - 7200) * 1_000_000 + pid;
+        assert_eq!(dev.action, Action::Terminate { pids: vec![(702, ident(702)), (703, ident(703))] });
         assert!(dev.owner.contains("settled"), "{}", dev.owner);
         assert_eq!(dev.class, Class::Orphan);
     }
@@ -934,7 +963,9 @@ mod tests {
     #[test]
     fn live_sessions_and_protected_processes_are_never_findings() {
         let (f, _) = orphans(&world(), &Options::default());
-        for pid in [500, 600, 601, 602, 705, 706, 707, 708, 710, 800, 801, 802, 803, 804, 805, 806, 807] {
+        for pid in
+            [500, 600, 601, 602, 705, 706, 707, 708, 710, 712, 713, 714, 715, 800, 801, 802, 803, 804, 805, 806, 807]
+        {
             assert!(by_target(&f, pid).is_none(), "pid {pid} must not be a finding: {:?}", by_target(&f, pid));
         }
     }
@@ -1016,7 +1047,7 @@ mod tests {
             kind,
             target: target.into(),
             app: None,
-            target_start: Some(NOW / 1000 - 7200),
+            target_ident: Some((NOW / 1000 - 7200) * 1_000_000 + 702),
             booted: false,
             owner,
             user: users::User { name: "ana".into(), uid: UID },

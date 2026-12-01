@@ -73,8 +73,9 @@ pub struct Lease {
     pub target: String,
     /// The browser for a tab, e.g. Helium.
     pub app: Option<String>,
-    /// Start of the leased pid (window, process), against pid reuse.
-    pub target_start: Option<u64>,
+    /// `procs::ident` of the leased pid (window, process), against pid reuse.
+    #[serde(default)]
+    pub target_ident: Option<u64>,
     /// The holder booted this simulator; only then does reap shut it down.
     #[serde(default)]
     pub booted: bool,
@@ -161,12 +162,11 @@ pub fn add(
     owner: Owner,
     ttl_ms: Option<u64>,
     booted: bool,
-    procs: &[Row],
 ) -> Result<Lease> {
     if owner.pid.is_none() && owner.thread.is_none() && ttl_ms.is_none() {
         bail!("no agent process above this one; pass --owner <t3 thread id | pid> or --ttl");
     }
-    let target_start = match kind {
+    let target_ident = match kind {
         Kind::Window | Kind::Process => {
             let pid: u32 = target
                 .split(':')
@@ -174,12 +174,12 @@ pub fn add(
                 .unwrap_or_default()
                 .parse()
                 .context("the ref of a window or process lease is a pid, or pid:window title")?;
-            Some(procs.iter().find(|r| r.pid == pid).with_context(|| format!("no process {pid}"))?.start)
+            Some(crate::procs::ident(pid).with_context(|| format!("no process {pid}"))?)
         }
         Kind::Tab | Kind::Sim => None,
     };
     let created = paths::now_ms();
-    paths::create_dir_all(&dir())?;
+    std::fs::create_dir_all(dir())?;
     for n in 0..100 {
         let id = format!(
             "{kind}-{}{}",
@@ -196,7 +196,7 @@ pub fn add(
             kind,
             target: target.clone(),
             app: app.clone(),
-            target_start,
+            target_ident,
             booted,
             owner: owner.clone(),
             user: users::current(),
@@ -378,16 +378,24 @@ fn wait_gone(pids: &[(u32, u64)], limit: Duration) -> bool {
 /// a pid with its `procs::ident`, re-checked right before every signal, so a
 /// pid reused during the wait is never hit.
 pub fn terminate(pids: &[(u32, u64)], limit: Duration) -> Result<String> {
-    let sent: Vec<(u32, u64)> =
-        pids.iter().copied().filter(|(p, i)| crate::procs::signal(*p, *i, libc::SIGTERM)).collect();
+    let mut sent = Vec::new();
+    for &(p, i) in pids {
+        if crate::procs::signal(p, i, libc::SIGTERM).with_context(|| format!("TERM to pid {p}"))? {
+            sent.push((p, i));
+        }
+    }
     if sent.is_empty() {
         return Ok("already gone".into());
     }
     if wait_gone(&sent, limit) {
         return Ok(format!("{} stopped on TERM", sent.len()));
     }
-    let left: Vec<(u32, u64)> =
-        sent.iter().copied().filter(|(p, i)| crate::procs::signal(*p, *i, libc::SIGKILL)).collect();
+    let mut left = Vec::new();
+    for &(p, i) in &sent {
+        if crate::procs::signal(p, i, libc::SIGKILL).with_context(|| format!("KILL to pid {p}"))? {
+            left.push((p, i));
+        }
+    }
     if wait_gone(&left, Duration::from_secs(3)) {
         Ok(format!("{} stopped, {} needed KILL", sent.len(), left.len()))
     } else {
@@ -409,7 +417,7 @@ pub fn quit_app(pid: u32, ident: u64, force: bool) -> Result<String> {
     );
     match osascript("JavaScript", &script)?.as_str() {
         "none" => {
-            if !crate::procs::signal(pid, ident, if force { libc::SIGKILL } else { libc::SIGTERM }) {
+            if !crate::procs::signal(pid, ident, if force { libc::SIGKILL } else { libc::SIGTERM })? {
                 return Ok("already gone".into());
             }
             if wait_gone(&[(pid, ident)], Duration::from_secs(10)) {
@@ -498,7 +506,7 @@ mod tests {
             kind: Kind::Window,
             target: "123:Untitled 2".into(),
             app: None,
-            target_start: None,
+            target_ident: None,
             booted: false,
             owner: Owner::default(),
             user: User::default(),
