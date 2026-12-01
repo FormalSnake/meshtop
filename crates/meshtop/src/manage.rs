@@ -939,10 +939,11 @@ pub fn job_cmd(cmd: JobCmd) -> Result<i32> {
             } else {
                 for s in all.iter().take(30) {
                     println!(
-                        "{:<40} {:<10} {:>4}  {}",
+                        "{:<40} {:<10} {:>4}  {:<12} {}",
                         s.id,
                         format!("{:?}", s.state).to_lowercase(),
                         ago(s.record.created),
+                        s.record.user.as_ref().map_or("-", |u| u.name.as_str()),
                         s.record.spec.cmd.join(" ")
                     );
                 }

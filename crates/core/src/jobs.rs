@@ -12,6 +12,11 @@
 //! stale "running" behind, and a child that outlives its supervisor still
 //! counts as running. A job with no result and a free lock is `lost`: its
 //! outcome is unknown, never assumed to be a failure or a success.
+//!
+//! With a shared state dir (`paths::shared`), every job is also published to
+//! `$SHARED/jobs/<uid>.<id>.json` with a second lock beside it, so the other
+//! accounts on the machine can list it and see whether it runs. Its log and
+//! its control stay in the starting account's own dir.
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
@@ -157,6 +162,73 @@ pub fn root() -> PathBuf {
     paths::state().join("jobs")
 }
 
+/// A job as the other accounts on this machine see it.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct IndexEntry {
+    pub record: Record,
+    /// The job's own dir, in its account's state.
+    pub dir: PathBuf,
+    pub outcome: Option<Outcome>,
+    #[serde(default)]
+    pub cancelled: bool,
+}
+
+fn index_file(uid: u32, id: &str, ext: &str) -> Option<PathBuf> {
+    paths::shared().map(|s| s.join("jobs").join(format!("{uid}.{id}.{ext}")))
+}
+
+/// Mirrors this account's job into the shared index, when there is one.
+/// Best effort: the job itself never depends on it.
+fn publish(record: &Record, outcome: Option<&Outcome>) {
+    let id = &record.spec.id;
+    let Some(path) = index_file(crate::users::uid(), id, "json") else { return };
+    let entry = IndexEntry {
+        record: record.clone(),
+        dir: dir(id),
+        outcome: outcome.cloned(),
+        cancelled: dir(id).join("cancelled").exists(),
+    };
+    let _ = paths::write_json(&path, &entry);
+}
+
+/// Jobs other accounts published to the shared index.
+pub fn foreign() -> Vec<IndexEntry> {
+    let Some(d) = paths::shared().map(|s| s.join("jobs")) else { return vec![] };
+    let me = format!("{}.", crate::users::uid());
+    std::fs::read_dir(d)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().to_string();
+            n.ends_with(".json") && !n.starts_with(&me)
+        })
+        .filter_map(|e| paths::read_json::<IndexEntry>(&e.path()))
+        .collect()
+}
+
+fn foreign_status(e: IndexEntry) -> Status {
+    let uid = e.record.user.as_ref().map_or(u32::MAX, |u| u.uid);
+    let running = index_file(uid, &e.record.spec.id, "lock").is_some_and(|l| held(&l));
+    let (state, detail) = derive(&e.record, e.outcome.as_ref(), e.cancelled, running);
+    let log_bytes = std::fs::metadata(e.dir.join("log")).map(|m| m.len()).unwrap_or(0);
+    Status {
+        id: e.record.spec.id.clone(),
+        state,
+        record: e.record,
+        outcome: e.outcome,
+        delivery: None,
+        quiet_ms: None,
+        log_bytes,
+        detail,
+        auth: None,
+    }
+}
+
+fn find_foreign(id: &str) -> Option<IndexEntry> {
+    foreign().into_iter().find(|e| e.record.spec.id == id)
+}
+
 fn dir(id: &str) -> PathBuf {
     root().join(id)
 }
@@ -194,16 +266,7 @@ pub fn new_id(cmd: &[String]) -> String {
 }
 
 fn open_lock(path: &Path) -> Result<File> {
-    if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d)?;
-    }
-    OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(path)
-        .with_context(|| format!("opening {}", path.display()))
+    paths::open_lock(path).with_context(|| format!("opening {}", path.display()))
 }
 
 /// Non-blocking exclusive flock. `Ok(false)` when someone else holds it.
@@ -216,9 +279,10 @@ fn try_flock(file: &File) -> Result<bool> {
     if err.raw_os_error() == Some(libc::EWOULDBLOCK) { Ok(false) } else { Err(err.into()) }
 }
 
-/// True when some live process holds the flock on `path`.
+/// True when some live process holds the flock on `path`. Read-only, so it
+/// also answers for another account's lock it cannot write.
 fn held(path: &Path) -> bool {
-    match open_lock(path) {
+    match File::open(path) {
         Ok(f) => !try_flock(&f).unwrap_or(true),
         Err(_) => false,
     }
@@ -228,7 +292,7 @@ fn lock_file_for(name: &str) -> PathBuf {
     use sha2::Digest;
     let hash = sha2::Sha256::digest(name.as_bytes());
     let hex: String = hash.iter().take(8).map(|b| format!("{b:02x}")).collect();
-    paths::state().join("locks").join(format!("{hex}.lock"))
+    paths::machine().join("locks").join(format!("{hex}.lock"))
 }
 
 /// Who holds a named resource lock right now, if anyone.
@@ -274,6 +338,7 @@ pub fn start(mut spec: Spec, exe: &Path) -> Result<Status> {
         user: Some(crate::users::current()),
     };
     paths::write_json(&d.join("job.json"), &record)?;
+    publish(&record, None);
     let log = OpenOptions::new().create(true).append(true).open(d.join("log"))?;
     let mut cmd = Command::new(exe);
     cmd.args(["job", "__supervise", &spec.id]).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
@@ -316,9 +381,22 @@ pub fn supervise(id: &str) -> Result<()> {
     let mut record: Record = paths::read_json(&d.join("job.json")).context("reading job.json")?;
     record.supervisor_pid = Some(std::process::id());
     paths::write_json(&d.join("job.json"), &record)?;
+    // The shared twin of the job lock, for accounts that cannot read `d`.
+    let shared_lock = match index_file(crate::users::uid(), id, "lock") {
+        Some(p) => {
+            let f = open_lock(&p)?;
+            try_flock(&f)?;
+            Some(f)
+        }
+        None => None,
+    };
+    publish(&record, None);
 
     let finish = |outcome: Outcome| -> Result<()> {
         paths::write_json(&d.join("result.json"), &outcome)?;
+        if let Some(r) = paths::read_json::<Record>(&d.join("job.json")) {
+            publish(&r, Some(&outcome));
+        }
         if let Some(url) = &record.spec.notify {
             deliver(id, url);
         }
@@ -361,7 +439,10 @@ pub fn supervise(id: &str) -> Result<()> {
     }
     // Own process group, so cancel reaches the compiler's children too.
     cmd.process_group(0);
-    let fds: Vec<i32> = std::iter::once(lock.as_raw_fd()).chain(held_locks.iter().map(|f| f.as_raw_fd())).collect();
+    let fds: Vec<i32> = std::iter::once(lock.as_raw_fd())
+        .chain(shared_lock.iter().map(|f| f.as_raw_fd()))
+        .chain(held_locks.iter().map(|f| f.as_raw_fd()))
+        .collect();
     unsafe {
         cmd.pre_exec(move || {
             for fd in &fds {
@@ -387,6 +468,7 @@ pub fn supervise(id: &str) -> Result<()> {
     record.pid = Some(child.id());
     record.started = Some(paths::now_ms());
     paths::write_json(&d.join("job.json"), &record)?;
+    publish(&record, None);
     let status = child.wait()?;
     use std::os::unix::process::ExitStatusExt;
     finish(Outcome { code: status.code(), signal: status.signal(), finished: paths::now_ms(), error: None })
@@ -444,39 +526,43 @@ fn modified_ms(path: &Path) -> Option<u64> {
     Some(t.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as u64)
 }
 
-pub fn status(id: &str) -> Result<Status> {
-    validate_id(id)?;
-    let d = dir(id);
-    let record: Record =
-        paths::read_json(&d.join("job.json")).with_context(|| format!("no job {id} on {}", host_name()))?;
-    let outcome: Option<Outcome> = paths::read_json(&d.join("result.json"));
-    let delivery: Option<Delivery> = paths::read_json(&d.join("notify.json"));
-    let cancelled = d.join("cancelled").exists();
-    let log = d.join("log");
-    let log_bytes = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
-    let mut detail = None;
-    let state = match &outcome {
+/// A job's state from what is on disk and whether its lock is held.
+fn derive(record: &Record, outcome: Option<&Outcome>, cancelled: bool, running: bool) -> (State, Option<String>) {
+    let state = match outcome {
         Some(o) if o.error.as_deref().is_some_and(|e| e.starts_with("lock ")) => State::Blocked,
         Some(o) if o.error.is_some() => State::Failed,
         Some(_) if cancelled => State::Cancelled,
         Some(o) if o.code == Some(0) => State::Succeeded,
         Some(_) => State::Failed,
-        None if held(&d.join("lock")) => State::Running,
+        None if running => State::Running,
         None if record.supervisor_pid.is_none() && paths::now_ms().saturating_sub(record.created) < 10_000 => {
             State::Starting
         }
+        None if record.boot != boot_time() => {
+            return (State::Lost, Some("the host rebooted while the job ran; its outcome is unknown".into()));
+        }
         None => {
-            detail = Some(if record.boot != boot_time() {
-                "the host rebooted while the job ran; its outcome is unknown".into()
-            } else {
-                "supervisor and command are gone without a result; the outcome is unknown".into()
-            });
-            State::Lost
+            return (
+                State::Lost,
+                Some("supervisor and command are gone without a result; the outcome is unknown".into()),
+            );
         }
     };
-    if let Some(o) = &outcome {
-        detail = o.error.clone();
-    }
+    (state, outcome.and_then(|o| o.error.clone()))
+}
+
+pub fn status(id: &str) -> Result<Status> {
+    validate_id(id)?;
+    let d = dir(id);
+    let Some(record) = paths::read_json::<Record>(&d.join("job.json")) else {
+        return find_foreign(id).map(foreign_status).with_context(|| format!("no job {id} on {}", host_name()));
+    };
+    let outcome: Option<Outcome> = paths::read_json(&d.join("result.json"));
+    let delivery: Option<Delivery> = paths::read_json(&d.join("notify.json"));
+    let cancelled = d.join("cancelled").exists();
+    let log = d.join("log");
+    let log_bytes = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
+    let (state, mut detail) = derive(&record, outcome.as_ref(), cancelled, held(&d.join("lock")));
     let quiet_ms = match state {
         State::Running => modified_ms(&log).map(|m| paths::now_ms().saturating_sub(m)),
         _ => None,
@@ -524,13 +610,20 @@ fn auth_dialog_since(_since: u64) -> Option<u64> {
     None
 }
 
-pub fn list() -> Vec<Status> {
-    let mut out: Vec<Status> = std::fs::read_dir(root())
+fn list_own() -> Vec<Status> {
+    std::fs::read_dir(root())
         .into_iter()
         .flatten()
         .flatten()
+        .filter(|e| e.path().join("job.json").is_file())
         .filter_map(|e| status(&e.file_name().to_string_lossy()).ok())
-        .collect();
+        .collect()
+}
+
+/// This account's jobs, and with a shared state dir every other account's.
+pub fn list() -> Vec<Status> {
+    let mut out = list_own();
+    out.extend(foreign().into_iter().map(foreign_status));
     out.sort_by_key(|s| std::cmp::Reverse(s.record.created));
     out
 }
@@ -539,7 +632,11 @@ pub fn list() -> Vec<Status> {
 /// costs no more than its tail.
 pub fn tail(id: &str, lines: usize) -> Result<String> {
     validate_id(id)?;
-    let mut f = File::open(dir(id).join("log"))?;
+    let path = match (dir(id).join("job.json").is_file(), find_foreign(id)) {
+        (false, Some(e)) => e.dir.join("log"),
+        _ => dir(id).join("log"),
+    };
+    let mut f = File::open(&path).with_context(|| format!("reading {}", path.display()))?;
     let len = f.metadata()?.len();
     let want = (lines as u64 * 400).max(4096).min(len);
     f.seek(SeekFrom::Start(len - want))?;
@@ -565,16 +662,25 @@ pub fn wait(id: &str, timeout: Duration) -> Result<Status> {
 }
 
 /// SIGTERM to the job's process group; the supervisor then records the exit.
+/// Another account's job can only be cancelled by root.
 pub fn cancel(id: &str) -> Result<Status> {
     let s = status(id)?;
     if s.finished() {
         return Ok(s);
     }
+    let mut d = dir(id);
+    if !d.join("job.json").is_file() {
+        let owner = s.record.user.as_ref().map_or_else(|| "another account".into(), |u| u.name.clone());
+        if !crate::users::is_root() {
+            bail!("job {id} belongs to {owner}; only {owner} or root can cancel it");
+        }
+        d = find_foreign(id).map(|e| e.dir).context("job left the shared index")?;
+    }
     let Some(pid) = s.record.pid else { bail!("job {id} has no command pid yet") };
     if s.record.boot != boot_time() {
         bail!("job {id} is from an earlier boot");
     }
-    std::fs::write(dir(id).join("cancelled"), b"")?;
+    std::fs::write(d.join("cancelled"), b"")?;
     if unsafe { libc::kill(-(pid as i32), libc::SIGTERM) } != 0 {
         return Err(std::io::Error::last_os_error()).context("signalling the job");
     }
@@ -585,7 +691,7 @@ pub fn cancel(id: &str) -> Result<Status> {
 /// timer and safe to run by hand.
 pub fn reconcile() -> Vec<String> {
     let mut done = Vec::new();
-    for s in list() {
+    for s in list_own() {
         let Some(url) = s.record.spec.notify.clone() else { continue };
         if !s.finished() {
             continue;
@@ -608,8 +714,10 @@ mod tests {
         let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("meshtop-jobs-{}-{}", std::process::id(), paths::now_ms()));
         unsafe { std::env::set_var("MESHTOP_STATE", &dir) };
+        unsafe { std::env::set_var("MESHTOP_SHARED", "") };
         let out = f();
         unsafe { std::env::remove_var("MESHTOP_STATE") };
+        unsafe { std::env::remove_var("MESHTOP_SHARED") };
         let _ = std::fs::remove_dir_all(&dir);
         out
     }
@@ -726,6 +834,67 @@ mod tests {
             let s = status("gone").unwrap();
             assert_eq!(s.state, State::Lost);
             assert!(s.outcome.is_none());
+        })
+    }
+
+    fn with_shared<T>(f: impl FnOnce(&Path) -> T) -> T {
+        let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("meshtop-shared-{}-{}", std::process::id(), paths::now_ms()));
+        unsafe { std::env::set_var("MESHTOP_STATE", dir.join("state")) };
+        unsafe { std::env::set_var("MESHTOP_SHARED", dir.join("shared")) };
+        let out = f(&dir.join("shared"));
+        unsafe { std::env::remove_var("MESHTOP_STATE") };
+        unsafe { std::env::remove_var("MESHTOP_SHARED") };
+        let _ = std::fs::remove_dir_all(&dir);
+        out
+    }
+
+    #[test]
+    fn shared_dir_publishes_jobs_and_holds_resource_locks_for_every_account() {
+        use std::os::unix::fs::PermissionsExt;
+        with_shared(|shared| {
+            run(Spec { id: "mine".into(), cmd: sh("exit 0"), locks: vec!["~/repo".into()], ..Default::default() })
+                .join()
+                .unwrap()
+                .unwrap();
+            let uid = crate::users::uid();
+            let entry: IndexEntry = paths::read_json(&shared.join(format!("jobs/{uid}.mine.json"))).unwrap();
+            assert_eq!(entry.outcome.unwrap().code, Some(0));
+            let lock = std::fs::read_dir(shared.join("locks"))
+                .unwrap()
+                .flatten()
+                .find(|e| e.path().extension().is_some_and(|x| x == "lock"))
+                .unwrap();
+            assert_eq!(lock.metadata().unwrap().permissions().mode() & 0o777, 0o664);
+            assert_eq!(std::fs::metadata(shared.join("locks")).unwrap().permissions().mode() & 0o7777, 0o2775);
+
+            // Another account's running job: listed, readable, not cancellable.
+            let ana = crate::users::User { name: "ana".into(), uid: 4242 };
+            let record = Record {
+                spec: Spec { id: "theirs".into(), cmd: sh("sleep 100"), ..Default::default() },
+                host: host_name(),
+                created: paths::now_ms() - 60_000,
+                boot: boot_time(),
+                supervisor_pid: Some(1),
+                pid: Some(1),
+                started: Some(paths::now_ms() - 60_000),
+                user: Some(ana),
+            };
+            let entry =
+                IndexEntry { record, dir: PathBuf::from("/nonexistent/theirs"), outcome: None, cancelled: false };
+            paths::write_json(&shared.join("jobs/4242.theirs.json"), &entry).unwrap();
+            let theirs = open_lock(&shared.join("jobs/4242.theirs.lock")).unwrap();
+            assert!(try_flock(&theirs).unwrap());
+            let all = list();
+            assert!(all.iter().any(|s| s.id == "mine" && s.state == State::Succeeded));
+            let s = status("theirs").unwrap();
+            assert_eq!(s.state, State::Running);
+            if !crate::users::is_root() {
+                let e = cancel("theirs").unwrap_err().to_string();
+                assert!(e.contains("belongs to ana"), "{e}");
+            }
+            drop(theirs);
+            assert_eq!(status("theirs").unwrap().state, State::Lost);
         })
     }
 

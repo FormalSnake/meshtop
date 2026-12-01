@@ -73,7 +73,7 @@ pub struct Hold {
 }
 
 fn holds_path() -> std::path::PathBuf {
-    paths::state().join("holds.json")
+    paths::machine().join("holds.json")
 }
 
 pub fn holds() -> Vec<Hold> {
@@ -539,7 +539,7 @@ pub fn observation(at: u64, modes: Vec<ModeProbe>) -> Observation {
 }
 
 fn cache_dir() -> PathBuf {
-    paths::state().join("hosts")
+    paths::machine().join("hosts")
 }
 
 pub fn cached(name: &str) -> Cached {
@@ -575,12 +575,7 @@ pub fn observe_with(name: &str, max_age: Duration, probe: &dyn Fn() -> Observati
     if fresh(&c) {
         return Ok(c);
     }
-    std::fs::create_dir_all(cache_dir())?;
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(cache_dir().join(format!("{name}.lock")))?;
+    let lock = paths::open_lock(&cache_dir().join(format!("{name}.lock")))?;
     // Held at most one probe long, which is bounded by its own deadline.
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
         return Err(std::io::Error::last_os_error()).context("locking the host cache");
@@ -1161,8 +1156,10 @@ mod tests {
         let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("meshtop-hosts-{}-{}", std::process::id(), paths::now_ms()));
         unsafe { std::env::set_var("MESHTOP_STATE", &dir) };
+        unsafe { std::env::set_var("MESHTOP_SHARED", "") };
         let out = f();
         unsafe { std::env::remove_var("MESHTOP_STATE") };
+        unsafe { std::env::remove_var("MESHTOP_SHARED") };
         let _ = std::fs::remove_dir_all(&dir);
         out
     }

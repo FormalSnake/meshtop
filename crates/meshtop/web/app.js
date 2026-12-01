@@ -229,7 +229,7 @@ const views = {
         h("td", { class: "mono" }, j.id),
         h("td", {}, state(j.state), j.outcome?.code != null && j.state !== "succeeded" ? h("span", { class: "muted mono" }, ` exit ${j.outcome.code}`) : null,
           j.quiet_ms > 60000 ? h("div", { class: "muted" }, `quiet ${span(j.quiet_ms)}, still holds its lock`) : null),
-        h("td", { class: "opt" }, j.record.owner || "unknown"),
+        h("td", { class: "opt" }, j.record.owner || "unknown", j.record.user ? h("div", { class: "muted" }, "account " + j.record.user.name) : null),
         h("td", { class: "mono why opt" }, j.record.cmd.join(" ")),
         h("td", { class: "num opt" }, ago(j.record.created)),
         h("td", { class: "act" },

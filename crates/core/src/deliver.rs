@@ -552,8 +552,10 @@ mod tests {
         let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("meshtop-deliver-{}-{}", std::process::id(), paths::now_ms()));
         unsafe { std::env::set_var("MESHTOP_STATE", &dir) };
+        unsafe { std::env::set_var("MESHTOP_SHARED", "") };
         let out = f();
         unsafe { std::env::remove_var("MESHTOP_STATE") };
+        unsafe { std::env::remove_var("MESHTOP_SHARED") };
         let _ = std::fs::remove_dir_all(&dir);
         out
     }
