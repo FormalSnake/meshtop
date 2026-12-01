@@ -2,6 +2,7 @@ mod app;
 mod deliver;
 mod live;
 mod manage;
+mod reap;
 mod serve;
 mod ui;
 
@@ -74,6 +75,13 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Find what agent sessions left behind (orphaned processes, worktrees,
+    /// expired leases, stray apps and simulators, lost jobs). Dry run unless
+    /// `--apply`.
+    Reap(reap::ReapArgs),
+    /// Leases on windows, tabs, simulators and processes an agent opened.
+    #[command(subcommand)]
+    Lease(reap::LeaseCmd),
 }
 
 fn main() -> Result<()> {
@@ -88,6 +96,8 @@ fn main() -> Result<()> {
         Some(Cmd::Deliver(c)) => deliver::deliver_cmd(c)?,
         Some(Cmd::Serve(a)) => serve::run(a)?,
         Some(Cmd::Who { json }) => manage::who_cmd(json)?,
+        Some(Cmd::Reap(a)) => reap::reap_cmd(a)?,
+        Some(Cmd::Lease(c)) => reap::lease_cmd(c)?,
         other => {
             monitor(cli.config, other)?;
             0
