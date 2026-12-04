@@ -274,12 +274,14 @@ const MARKER: &str = "meshtop-probe";
 
 /// One round trip that names the OS, the machine and the boot. Valid in sh
 /// and fish; PowerShell has neither, so Windows modes go through cmd.
+/// `uname -n` rather than `hostname`, which Tumbleweed leaves out unless the
+/// `hostname` package is installed (g815 has none).
 fn probe_command(os: &str) -> String {
     if os == "windows" {
         format!("cmd /c \"echo {MARKER} & ver & hostname\"")
     } else {
         format!(
-            "echo {MARKER}; uname -s; hostname; cat /proc/sys/kernel/random/boot_id 2>/dev/null || sysctl -n kern.boottime 2>/dev/null"
+            "echo {MARKER}; uname -s; uname -n; cat /proc/sys/kernel/random/boot_id 2>/dev/null || sysctl -n kern.boottime 2>/dev/null"
         )
     }
 }
