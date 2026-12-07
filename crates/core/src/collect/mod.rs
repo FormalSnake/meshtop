@@ -28,7 +28,6 @@ pub struct Collector {
     rules: Vec<Rule>,
     gpu: gpu::Gpus,
     battery: Option<crate::model::Battery>,
-    herdr: Option<PathBuf>,
     last: Instant,
     last_slow: Option<Instant>,
 }
@@ -47,7 +46,6 @@ impl Collector {
             rules,
             gpu: gpu::Gpus::detect(),
             battery: None,
-            herdr: std::env::var_os("HERDR_BIN_PATH").map(PathBuf::from).or_else(|| find("herdr")),
             last: Instant::now(),
             last_slow: None,
         };
@@ -115,7 +113,7 @@ impl Collector {
         self.temperatures(&mut snap);
         self.processes(&mut snap);
         let names = self.users.list().iter().map(|u| (**u.id(), u.name().to_string())).collect();
-        snap.agents = agents::read(self.herdr.as_deref(), &self.sys, &names);
+        snap.agents = agents::read(&self.sys, &names);
         snap.conns = conns::read(&self.sys);
         // A connection to one of our own addresses never leaves the machine.
         snap.conns.retain(|c| !snap.addrs.contains(&c.remote));

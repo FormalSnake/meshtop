@@ -1,13 +1,10 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-
-use serde::Deserialize;
 use sysinfo::System;
 
 use crate::model::Agent;
 
-/// Process names of the coding agents meshtop recognises outside Herdr.
+/// Process names of the coding agents meshtop recognises.
 pub const AGENT_NAMES: &[&str] =
     &["claude", "codex", "opencode", "gemini", "amp", "droid", "cursor-agent", "kimi", "qwen"];
 
@@ -19,32 +16,9 @@ struct Found<'a> {
     uid: Option<u32>,
 }
 
-#[derive(Deserialize)]
-struct HerdrList {
-    result: HerdrResult,
-}
-
-#[derive(Deserialize)]
-struct HerdrResult {
-    agents: Vec<HerdrAgent>,
-}
-
-#[derive(Deserialize)]
-struct HerdrAgent {
-    agent: String,
-    agent_status: String,
-    name: Option<String>,
-    cwd: Option<String>,
-    terminal_title_stripped: Option<String>,
-}
-
-/// Coding agents on this machine. Agents in a Herdr session come with their
-/// state and task title from `herdr agent list`; any other agent process is
-/// listed by name and working directory, with "working" meaning it is using
-/// CPU right now.
-pub fn read(herdr: Option<&Path>, sys: &System, names: &HashMap<u32, String>) -> Vec<Agent> {
-    // Agent processes per working directory, so Herdr's entries can borrow
-    // their CPU and memory and the rest are listed on their own.
+/// Coding agents on this machine, by process name and working directory.
+/// "working" means it is using CPU right now.
+pub fn read(sys: &System, names: &HashMap<u32, String>) -> Vec<Agent> {
     let mut by_cwd: HashMap<PathBuf, Vec<Found>> = HashMap::new();
     for p in sys.processes().values() {
         if p.thread_kind().is_some() {
@@ -68,39 +42,14 @@ pub fn read(herdr: Option<&Path>, sys: &System, names: &HashMap<u32, String>) ->
     let user = |uid: Option<u32>| uid.map(|u| names.get(&u).cloned().unwrap_or_else(|| crate::users::name_of(u)));
 
     let mut agents = Vec::new();
-    for h in herdr.map(herdr_agents).unwrap_or_default() {
-        let cwd = h.cwd.unwrap_or_default();
-        let found = by_cwd
-            .get_mut(Path::new(&cwd))
-            .and_then(|procs| procs.iter().position(|f| f.kind == h.agent).map(|i| procs.remove(i)));
-        let (cpu, mem) = found.as_ref().map(|f| (f.cpu, f.mem)).unwrap_or_default();
-        let uid = found.as_ref().and_then(|f| f.uid);
-        agents.push(Agent {
-            kind: h.agent,
-            status: h.agent_status,
-            name: h.name,
-            title: h.terminal_title_stripped.filter(|t| !t.is_empty()),
-            cwd,
-            cpu,
-            mem,
-            herdr: true,
-            pid: found.as_ref().map(|f| f.pid),
-            user: user(uid),
-            uid,
-        });
-    }
-
     for (cwd, procs) in by_cwd {
         for f in procs {
             agents.push(Agent {
                 kind: f.kind.into(),
                 status: if f.cpu >= 2.0 { "working" } else { "idle" }.into(),
-                name: None,
-                title: None,
                 cwd: cwd.to_string_lossy().into(),
                 cpu: f.cpu,
                 mem: f.mem,
-                herdr: false,
                 pid: Some(f.pid),
                 user: user(f.uid),
                 uid: f.uid,
@@ -108,9 +57,4 @@ pub fn read(herdr: Option<&Path>, sys: &System, names: &HashMap<u32, String>) ->
         }
     }
     agents
-}
-
-fn herdr_agents(bin: &Path) -> Vec<HerdrAgent> {
-    let Ok(out) = Command::new(bin).args(["agent", "list"]).output() else { return Vec::new() };
-    serde_json::from_slice::<HerdrList>(&out.stdout).map(|l| l.result.agents).unwrap_or_default()
 }

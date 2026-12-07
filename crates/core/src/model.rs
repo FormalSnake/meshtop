@@ -115,19 +115,16 @@ pub struct Conn {
     pub uid: Option<u32>,
 }
 
-/// A coding agent session, from Herdr when it runs there.
+/// A coding agent process.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Agent {
     /// claude, codex, …
     pub kind: String,
-    /// idle, working, blocked, done or unknown.
+    /// idle or working.
     pub status: String,
-    pub name: Option<String>,
-    pub title: Option<String>,
     pub cwd: String,
     pub cpu: f32,
     pub mem: u64,
-    pub herdr: bool,
     /// The agent's process, when one was matched.
     #[serde(default)]
     pub pid: Option<u32>,

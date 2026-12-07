@@ -16,7 +16,7 @@ meshtop can watch it.
 ┌────────────────┐   ssh, JSON lines  ┌───────────────────────────┐
 │ meshtop        │ ◀───────────────── │ meshtop agent --interval 1│
 │ cards, map,    │                    │ sysinfo, sockets, GPU,    │
-│ agents         │                    │ herdr agent list          │
+│ agents         │                    │ agent processes           │
 └────────────────┘                    └───────────────────────────┘
 ```
 
@@ -33,7 +33,7 @@ The machine meshtop runs on is sampled in process instead.
 | Disks, temperatures, battery | per mount, hottest sensors, charge and power source |
 | Processes | top by CPU or memory, with user and command line |
 | Activity | counts per rule: running nix builds, builds served, rustc, mosh sessions, your own |
-| Agents | Claude, Codex and other coding agents, with state and task title from Herdr, or by process outside it |
+| Agents | Claude, Codex and other coding agents by process, with state, project, CPU and memory |
 | Mesh | TCP links between your hosts, labelled ssh, nix build, syncthing, rdp, http or your own port names |
 | Plan usage | 5 hour and weekly limits of each signed-in Claude Code and Codex account |
 

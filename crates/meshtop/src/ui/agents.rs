@@ -11,9 +11,7 @@ use crate::model::Agent;
 /// Agent states as symbol plus word, so a state never rests on colour alone.
 pub fn status(s: &str) -> (Span<'static>, Span<'static>) {
     let (sym, word, style) = match s {
-        "blocked" => ("▲", "needs input", Style::new().fg(Color::Yellow).bold()),
         "working" => ("●", "working", Style::new().fg(Color::Green)),
-        "done" => ("✓", "done", Style::new()),
         "idle" => ("○", "idle", Style::new().fg(MUTED)),
         _ => ("?", "unknown", Style::new().fg(MUTED)),
     };
@@ -22,15 +20,13 @@ pub fn status(s: &str) -> (Span<'static>, Span<'static>) {
 
 fn rank(s: &str) -> u8 {
     match s {
-        "blocked" => 0,
-        "working" => 1,
-        "done" => 2,
-        "idle" => 3,
-        _ => 4,
+        "working" => 0,
+        "idle" => 1,
+        _ => 2,
     }
 }
 
-/// Every agent on every live host, the ones waiting on you first.
+/// Every agent on every live host, the working ones first.
 pub fn collect(app: &App) -> Vec<(usize, &Agent)> {
     let interval = app.interval();
     let mut all: Vec<(usize, &Agent)> = app
@@ -52,15 +48,6 @@ pub fn project(cwd: &str) -> String {
         [last, parent] if matches!(*parent, "apps" | "packages" | "crates" | "nix") => format!("{parent}/{last}"),
         [last, ..] if !last.is_empty() => last.to_string(),
         _ => "~".into(),
-    }
-}
-
-pub fn title(a: &Agent) -> String {
-    match (&a.name, &a.title) {
-        (Some(n), Some(t)) => format!("{n}: {t}"),
-        (Some(n), None) => n.clone(),
-        (None, Some(t)) => t.clone(),
-        (None, None) => String::new(),
     }
 }
 
@@ -90,21 +77,19 @@ pub fn draw_view(f: &mut Frame, area: Rect, app: &App) {
                 Cell::from(Span::styled(app.hosts[*i].cfg.name.clone(), host_color(*i))),
                 Cell::from(Span::styled(a.kind.clone(), MUTED)),
                 Cell::from(project(&a.cwd)),
-                Cell::from(title(a)),
                 Cell::from(format!("{:.0}%", a.cpu)),
                 Cell::from(Span::styled(bytes(a.mem), MUTED)),
             ])
         })
         .collect();
-    let header = Row::new(["state", "host", "agent", "project", "task", "cpu", "mem"]).style(Style::new().fg(MUTED));
+    let header = Row::new(["state", "host", "agent", "project", "cpu", "mem"]).style(Style::new().fg(MUTED));
     let table = Table::new(
         rows,
         [
             Constraint::Length(14),
             Constraint::Length(12),
             Constraint::Length(8),
-            Constraint::Length(22),
-            Constraint::Min(20),
+            Constraint::Min(22),
             Constraint::Length(6),
             Constraint::Length(7),
         ],
@@ -117,7 +102,6 @@ pub fn draw_view(f: &mut Frame, area: Rect, app: &App) {
 /// The compact list on the overview, next to the map.
 pub fn draw_panel(f: &mut Frame, area: Rect, app: &App) {
     let agents = collect(app);
-    let inner_w = area.width.saturating_sub(2) as usize;
     let rows: Vec<Row> = agents
         .iter()
         .take(area.height.saturating_sub(2) as usize)
@@ -128,14 +112,14 @@ pub fn draw_panel(f: &mut Frame, area: Rect, app: &App) {
             Row::new(vec![
                 Cell::from(sym),
                 Cell::from(Span::styled(truncate(&app.hosts[*i].cfg.name, 10), host_color(*i))),
-                Cell::from(truncate(&project(&a.cwd), 18)),
-                Cell::from(Span::styled(truncate(&title(a), inner_w.saturating_sub(32)), MUTED)),
+                Cell::from(Span::styled(a.kind.clone(), MUTED)),
+                Cell::from(project(&a.cwd)),
             ])
         })
         .collect();
     let working = agents.iter().filter(|(_, a)| a.status == "working").count();
     let table =
-        Table::new(rows, [Constraint::Length(1), Constraint::Length(10), Constraint::Length(18), Constraint::Min(0)])
+        Table::new(rows, [Constraint::Length(1), Constraint::Length(10), Constraint::Length(8), Constraint::Min(0)])
             .block(panel(&format!("agents  {working}/{} working", agents.len())));
     f.render_widget(table, area);
 }

@@ -147,8 +147,7 @@ fn inspector(f: &mut Frame, area: Rect, app: &App) {
         rows.push((Line::from(Span::styled("agents", Style::new().bold())), None));
         for a in &s.agents {
             let (sym, _) = super::agents::status(&a.status);
-            let what = super::agents::title(a);
-            let text = if what.is_empty() { super::agents::project(&a.cwd) } else { what };
+            let text = super::agents::project(&a.cwd);
             rows.push((
                 Line::from(vec![
                     sym,
