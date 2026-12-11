@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::collect::agents::AGENT_NAMES;
 use crate::jobs;
@@ -104,18 +104,130 @@ fn gui_sessions(procs: &[Row]) -> Option<HashSet<u32>> {
     if cfg!(target_os = "macos") {
         return Some(procs.iter().filter(|r| r.name == "loginwindow" && r.uid != 0).map(|r| r.uid).collect());
     }
-    let out = std::process::Command::new("loginctl").args(["list-sessions", "--no-legend"]).output().ok()?;
-    let mut uids = HashSet::new();
+    Some(logind_sessions()?.iter().filter(|s| s.gui).filter_map(|s| s.uid).collect())
+}
+
+/// An account that is logged in, and how.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Login {
+    pub user: String,
+    pub uid: Option<u32>,
+    /// Login sessions: terminal, ssh and GUI.
+    pub sessions: usize,
+    pub gui: bool,
+    /// Its session is the one on the display.
+    pub console: bool,
+}
+
+struct Session {
+    uid: Option<u32>,
+    user: String,
+    gui: bool,
+    active: bool,
+}
+
+/// logind's user sessions; the per-user manager and greeter sessions are no
+/// one logging in. `None` when loginctl cannot be asked.
+fn logind_sessions() -> Option<Vec<Session>> {
+    use std::process::Command;
+    let out = Command::new("loginctl").args(["list-sessions", "--no-legend"]).output().ok()?;
+    let mut sessions = Vec::new();
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let mut f = line.split_whitespace();
-        let (Some(id), Some(uid)) = (f.next(), f.next()) else { continue };
-        let t =
-            std::process::Command::new("loginctl").args(["show-session", id, "-p", "Type", "--value"]).output().ok()?;
-        if matches!(String::from_utf8_lossy(&t.stdout).trim(), "x11" | "wayland") {
-            uids.extend(uid.parse::<u32>().ok());
+        let (Some(id), Some(uid), Some(user)) = (f.next(), f.next(), f.next()) else { continue };
+        let props = Command::new("loginctl")
+            .args(["show-session", id, "-p", "Type", "-p", "Class", "-p", "Active"])
+            .output()
+            .ok()?;
+        let props = String::from_utf8_lossy(&props.stdout);
+        let prop = |k: &str| props.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('=')).unwrap_or("");
+        if prop("Class") != "user" {
+            continue;
+        }
+        sessions.push(Session {
+            uid: uid.parse().ok(),
+            user: user.into(),
+            gui: matches!(prop("Type"), "x11" | "wayland"),
+            active: prop("Active") == "yes",
+        });
+    }
+    Some(sessions)
+}
+
+/// utmpx login records as (user, line), one per terminal, ssh or GUI login.
+#[cfg(target_os = "macos")]
+fn utmp_logins() -> Vec<(String, String)> {
+    static UTX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _g = UTX.lock().unwrap_or_else(|e| e.into_inner());
+    let text = |raw: &[libc::c_char]| {
+        let bytes: Vec<u8> = raw.iter().take_while(|c| **c != 0).map(|c| *c as u8).collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    let mut out = Vec::new();
+    // SAFETY: the utmpx cursor is process-global and guarded by UTX; each
+    // entry is copied out before the next call reuses its buffer.
+    unsafe {
+        libc::setutxent();
+        loop {
+            let e = libc::getutxent();
+            if e.is_null() {
+                break;
+            }
+            if (*e).ut_type == libc::USER_PROCESS {
+                out.push((text(&(*e).ut_user), text(&(*e).ut_line)));
+            }
+        }
+        libc::endutxent();
+    }
+    out
+}
+
+/// macOS records a GUI login in utmpx on the `console` line; a session
+/// switched to the background can lack one, so `loginwindow` adds it.
+#[cfg(target_os = "macos")]
+fn sessions_here(procs: &[(String, u32)]) -> Vec<Session> {
+    let console = console_owner();
+    let mut out: Vec<Session> = utmp_logins()
+        .into_iter()
+        .map(|(user, line)| {
+            let uid = users::by_name(&user).map(|a| a.user.uid);
+            let gui = line == "console";
+            Session { uid, user, gui, active: gui && uid.is_some() && uid == console }
+        })
+        .collect();
+    let gui: HashSet<u32> =
+        procs.iter().filter(|(n, uid)| n == "loginwindow" && *uid != 0).map(|(_, uid)| *uid).collect();
+    for uid in gui {
+        if !out.iter().any(|s| s.gui && s.uid == Some(uid)) {
+            out.push(Session { uid: Some(uid), user: users::name_of(uid), gui: true, active: console == Some(uid) });
         }
     }
-    Some(uids)
+    out
+}
+
+#[cfg(not(target_os = "macos"))]
+fn sessions_here(_procs: &[(String, u32)]) -> Vec<Session> {
+    logind_sessions().unwrap_or_default()
+}
+
+/// Who is logged in, one entry per account. `procs` is the process table as
+/// (name, uid), which tells GUI sessions apart on macOS.
+pub fn logins(procs: &[(String, u32)]) -> Vec<Login> {
+    let mut by_user: BTreeMap<String, Login> = BTreeMap::new();
+    for s in sessions_here(procs) {
+        let l = by_user.entry(s.user.clone()).or_insert(Login {
+            user: s.user,
+            uid: s.uid,
+            sessions: 0,
+            gui: false,
+            console: false,
+        });
+        l.sessions += 1;
+        l.gui |= s.gui;
+        l.console |= s.gui && s.active;
+    }
+    by_user.into_values().collect()
 }
 
 /// The account whose session is on the display. `/dev/console` goes to whoever logged in last,

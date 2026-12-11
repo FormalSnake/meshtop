@@ -5,6 +5,7 @@ mod manage;
 mod reap;
 mod serve;
 mod ui;
+mod watch;
 
 use meshtop_core::{collect, config, model, source, topo, usage};
 
@@ -82,6 +83,10 @@ enum Cmd {
     /// Leases on windows, tabs, simulators and processes an agent opened.
     #[command(subcommand)]
     Lease(reap::LeaseCmd),
+    /// Every host, its agents, jobs and remote desktops as JSON lines on
+    /// stdout: a snapshot, then a line per change. For programs that run
+    /// meshtop as a child; see docs/watch.md.
+    Watch(watch::WatchArgs),
 }
 
 fn main() -> Result<()> {
@@ -98,6 +103,7 @@ fn main() -> Result<()> {
         Some(Cmd::Who { json }) => manage::who_cmd(json)?,
         Some(Cmd::Reap(a)) => reap::reap_cmd(a)?,
         Some(Cmd::Lease(c)) => reap::lease_cmd(c)?,
+        Some(Cmd::Watch(a)) => watch::run(a, cli.config)?,
         other => {
             monitor(cli.config, other)?;
             0

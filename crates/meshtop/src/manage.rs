@@ -662,10 +662,17 @@ pub enum JobCmd {
         #[arg(long)]
         json: bool,
     },
+    /// The log's last lines. `--follow` keeps printing new lines until the
+    /// job ends; `--json` prints a JSON line per log line and ends with the
+    /// job's status.
     Logs {
         id: String,
         #[arg(short = 'n', long, default_value_t = 60)]
         lines: usize,
+        #[arg(short, long)]
+        follow: bool,
+        #[arg(long)]
+        json: bool,
         #[arg(long)]
         host: Option<String>,
     },
@@ -799,6 +806,52 @@ fn run_remote(host: &str, args: &[String], stdin: Option<String>, limit: Duratio
     }
 }
 
+pub const JOB_SCHEMA: &str = "meshtop.job/1";
+
+/// A job's status as `--json` prints it: the status object plus `schema`.
+fn job_json(s: &jobs::Status) -> serde_json::Value {
+    let mut v = serde_json::to_value(s).unwrap_or_default();
+    if let Some(o) = v.as_object_mut() {
+        o.insert("schema".into(), JOB_SCHEMA.into());
+    }
+    v
+}
+
+/// Runs `meshtop <args>` on `host` with its output passed straight through
+/// as it comes, for `--follow`. A signal here ends the ssh session, which
+/// ends the remote command.
+fn stream_remote(host: &str, args: &[String]) -> Result<i32> {
+    let (dest, command) = remote(host);
+    for a in args {
+        if !a.chars().all(|c| c.is_ascii_alphanumeric() || "-_.=:/".contains(c)) {
+            bail!("argument {a:?} is not safe to pass over ssh");
+        }
+    }
+    let stop = hosts::cancel_on_signal();
+    let mut child = Command::new("ssh")
+        .args(["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=5"])
+        .args(["-o", "ServerAliveCountMax=3", "-o", "LogLevel=ERROR"])
+        .arg(&dest)
+        .arg(format!("{command} {}", args.join(" ")))
+        .stdin(Stdio::null())
+        .spawn()
+        .context("running ssh")?;
+    loop {
+        if let Some(st) = child.try_wait()? {
+            return Ok(match st.code() {
+                Some(255) | None => jobs::EXIT_TRANSPORT,
+                Some(c) => c,
+            });
+        }
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(0);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 fn state_code(s: &jobs::Status) -> i32 {
     match s.state {
         _ if s.auth.is_some() => jobs::EXIT_AUTH,
@@ -881,7 +934,7 @@ pub fn job_cmd(cmd: JobCmd) -> Result<i32> {
             }
             let s = jobs::start(spec, &std::env::current_exe()?)?;
             if json {
-                print_json(&s)?
+                print_json(&job_json(&s))?
             } else {
                 print_status(&s)
             }
@@ -895,7 +948,7 @@ pub fn job_cmd(cmd: JobCmd) -> Result<i32> {
             }
             let s = jobs::status(&id)?;
             if json {
-                print_json(&s)?
+                print_json(&job_json(&s))?
             } else {
                 print_status(&s)
             }
@@ -909,23 +962,50 @@ pub fn job_cmd(cmd: JobCmd) -> Result<i32> {
             }
             let s = jobs::wait(&id, Duration::from_secs(timeout))?;
             if json {
-                print_json(&s)?
+                print_json(&job_json(&s))?
             } else {
                 print_status(&s)
             }
             Ok(state_code(&s))
         }
-        JobCmd::Logs { id, lines, host } => {
+        JobCmd::Logs { id, lines, follow, json, host } => {
             if let Some(h) = host {
-                return run_remote(
-                    &h,
-                    &["job".into(), "logs".into(), id, "-n".into(), lines.to_string()],
-                    None,
-                    Duration::from_secs(20),
-                );
+                let mut a = vec!["job".into(), "logs".into(), id, "-n".into(), lines.to_string()];
+                a.extend(flag_args(&[(follow, "--follow"), (json, "--json")]));
+                if follow {
+                    return stream_remote(&h, &a);
+                }
+                return run_remote(&h, &a, None, Duration::from_secs(20));
             }
-            println!("{}", jobs::tail(&id, lines)?);
-            Ok(0)
+            if !follow && !json {
+                println!("{}", jobs::tail(&id, lines)?);
+                return Ok(0);
+            }
+            let stop = hosts::cancel_on_signal();
+            let mut out = std::io::stdout().lock();
+            let mut emit = |line: &str| {
+                let text = if json {
+                    serde_json::json!({ "type": "log", "line": line }).to_string()
+                } else {
+                    line.to_string()
+                };
+                writeln!(out, "{text}").and_then(|_| out.flush()).is_ok()
+            };
+            let s = if follow {
+                jobs::follow(&id, lines, stop, &mut emit)?
+            } else {
+                for l in jobs::tail(&id, lines)?.lines() {
+                    if !emit(l) {
+                        return Ok(0);
+                    }
+                }
+                jobs::status(&id)?
+            };
+            if json {
+                let end = serde_json::json!({ "type": "end", "status": job_json(&s) });
+                let _ = writeln!(out, "{end}");
+            }
+            Ok(if s.finished() { state_code(&s) } else { 0 })
         }
         JobCmd::List { host, json } => {
             if let Some(h) = host {
@@ -935,7 +1015,7 @@ pub fn job_cmd(cmd: JobCmd) -> Result<i32> {
             }
             let all = jobs::list();
             if json {
-                print_json(&all)?;
+                print_json(&all.iter().map(job_json).collect::<Vec<_>>())?;
             } else {
                 for s in all.iter().take(30) {
                     println!(

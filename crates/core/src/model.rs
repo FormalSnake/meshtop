@@ -39,6 +39,26 @@ pub struct Snapshot {
     pub activity: Vec<Activity>,
     pub agents: Vec<Agent>,
     pub conns: Vec<Conn>,
+
+    /// The fields below come with every slow sample (every 10s) and are
+    /// `None` in between and from agents that predate them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logins: Option<Vec<crate::who::Login>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop: Option<Vec<Listener>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jobs: Option<Vec<crate::jobs::Brief>>,
+}
+
+/// A remote desktop server listening on this machine.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Listener {
+    /// vnc or rdp.
+    pub protocol: String,
+    pub port: u16,
+    /// Bound to loopback only, so it is reachable through an ssh tunnel alone.
+    pub loopback_only: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -133,4 +153,7 @@ pub struct Agent {
     pub user: Option<String>,
     #[serde(default)]
     pub uid: Option<u32>,
+    /// Process start, Unix time in milliseconds.
+    #[serde(default)]
+    pub started: Option<u64>,
 }

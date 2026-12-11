@@ -161,6 +161,64 @@ impl Status {
     }
 }
 
+/// What a machine client needs of a job, without its env or notify URL.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Brief {
+    pub id: String,
+    pub state: State,
+    pub cmd: Vec<String>,
+    pub cwd: Option<PathBuf>,
+    pub owner: String,
+    pub user: Option<String>,
+    pub created: u64,
+    pub started: Option<u64>,
+    pub finished: Option<u64>,
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+    pub needs_auth: bool,
+    pub detail: Option<String>,
+}
+
+impl From<&Status> for Brief {
+    fn from(s: &Status) -> Self {
+        Self {
+            id: s.id.clone(),
+            state: s.state.clone(),
+            cmd: s.record.spec.cmd.clone(),
+            cwd: s.record.spec.cwd.clone(),
+            owner: s.record.spec.owner.clone(),
+            user: s.record.user.as_ref().map(|u| u.name.clone()),
+            created: s.record.created,
+            started: s.record.started,
+            finished: s.outcome.as_ref().map(|o| o.finished),
+            exit_code: s.outcome.as_ref().and_then(|o| o.code),
+            signal: s.outcome.as_ref().and_then(|o| o.signal),
+            needs_auth: s.auth.is_some(),
+            detail: s.detail.clone(),
+        }
+    }
+}
+
+const RECENT_MS: u64 = 24 * 3_600_000;
+const RECENT_MAX: usize = 30;
+
+/// Running jobs and those that ended in the last day, newest first, capped
+/// so a host with a long history does not bloat every slow sample.
+pub fn recent() -> Vec<Brief> {
+    let now = paths::now_ms();
+    let mut out: Vec<Brief> = list()
+        .iter()
+        .filter(|s| {
+            let ended = s.outcome.as_ref().map_or(s.record.created, |o| o.finished);
+            !s.finished() || now.saturating_sub(ended) < RECENT_MS
+        })
+        .map(Brief::from)
+        .collect();
+    out.truncate(RECENT_MAX);
+    out
+}
+
 pub fn root() -> PathBuf {
     paths::state().join("jobs")
 }
@@ -672,14 +730,18 @@ pub fn list() -> Vec<Status> {
     out
 }
 
+fn log_path(id: &str) -> Result<PathBuf> {
+    validate_id(id)?;
+    Ok(match (dir(id).join("job.json").is_file(), find_foreign(id)) {
+        (false, Some(e)) => e.dir.join("log"),
+        _ => dir(id).join("log"),
+    })
+}
+
 /// The last `lines` lines of the log, read from the end so a huge build log
 /// costs no more than its tail.
 pub fn tail(id: &str, lines: usize) -> Result<String> {
-    validate_id(id)?;
-    let path = match (dir(id).join("job.json").is_file(), find_foreign(id)) {
-        (false, Some(e)) => e.dir.join("log"),
-        _ => dir(id).join("log"),
-    };
+    let path = log_path(id)?;
     let mut f = File::open(&path).with_context(|| format!("reading {}", path.display()))?;
     let len = f.metadata()?.len();
     let want = (lines as u64 * 400).max(4096).min(len);
@@ -689,6 +751,73 @@ pub fn tail(id: &str, lines: usize) -> Result<String> {
     let text = String::from_utf8_lossy(&buf);
     let all: Vec<&str> = text.lines().collect();
     Ok(all[all.len().saturating_sub(lines)..].join("\n"))
+}
+
+/// The last `lines` lines of the log, then every line appended after them,
+/// until the job finishes, `stop` is set or `emit` returns false. Returns
+/// the job's status at that point.
+pub fn follow(
+    id: &str,
+    lines: usize,
+    stop: &std::sync::atomic::AtomicBool,
+    emit: &mut dyn FnMut(&str) -> bool,
+) -> Result<Status> {
+    use std::sync::atomic::Ordering;
+    let path = log_path(id)?;
+    let mut status = status(id)?;
+    let mut file: Option<File> = None;
+    let mut pos = 0u64;
+    let mut partial: Vec<u8> = Vec::new();
+    let mut checked = Instant::now();
+    loop {
+        if file.is_none()
+            && let Ok(mut f) = File::open(&path)
+        {
+            pos = f.metadata()?.len();
+            let want = (lines as u64 * 400).max(4096).min(pos);
+            f.seek(SeekFrom::Start(pos - want))?;
+            let mut buf = Vec::new();
+            (&mut f).take(want).read_to_end(&mut buf)?;
+            let mut segs: Vec<&[u8]> = buf.split(|b| *b == b'\n').collect();
+            // What follows the last newline is a line still being written.
+            partial = segs.pop().unwrap_or_default().to_vec();
+            // Reading from mid-file cuts the first line short.
+            let whole = &segs[usize::from(pos > want).min(segs.len())..];
+            for l in &whole[whole.len().saturating_sub(lines)..] {
+                if !emit(String::from_utf8_lossy(l).trim_end_matches('\r')) {
+                    return Ok(status);
+                }
+            }
+            file = Some(f);
+        }
+        let done = status.finished();
+        if let Some(f) = file.as_mut() {
+            f.seek(SeekFrom::Start(pos))?;
+            let mut buf = Vec::new();
+            f.read_to_end(&mut buf)?;
+            pos += buf.len() as u64;
+            partial.extend_from_slice(&buf);
+            while let Some(i) = partial.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = partial.drain(..=i).collect();
+                if !emit(String::from_utf8_lossy(&line[..i]).trim_end_matches('\r')) {
+                    return Ok(status);
+                }
+            }
+        }
+        if done || stop.load(Ordering::Relaxed) {
+            if !partial.is_empty() {
+                emit(&String::from_utf8_lossy(&partial));
+            }
+            return Ok(status);
+        }
+        std::thread::sleep(Duration::from_millis(250));
+        // Status costs more than a read; the log is read once more after the
+        // job is seen finished, so no line written before the end is lost.
+        if checked.elapsed() >= Duration::from_secs(1) {
+            checked = Instant::now();
+            status = self::status(id)?;
+        }
+    }
 }
 
 /// Polls until the job finishes or `timeout` passes. The deadline only

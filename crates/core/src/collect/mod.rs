@@ -1,6 +1,7 @@
 pub mod agents;
 mod battery;
 mod conns;
+pub mod desktop;
 mod gpu;
 
 use std::collections::{HashMap, HashSet};
@@ -79,11 +80,13 @@ impl Collector {
         self.networks.refresh(true);
         self.components.refresh(true);
 
+        let mut slow = false;
         if self.last_slow.is_none_or(|t| t.elapsed() >= SLOW_EVERY) {
             self.last_slow = Some(Instant::now());
             self.disks.refresh(true);
             self.users.refresh();
             self.battery = battery::read();
+            slow = true;
         }
 
         let load = System::load_average();
@@ -117,6 +120,17 @@ impl Collector {
         snap.conns = conns::read(&self.sys);
         // A connection to one of our own addresses never leaves the machine.
         snap.conns.retain(|c| !snap.addrs.contains(&c.remote));
+        if slow {
+            let procs: Vec<(String, u32)> = self
+                .sys
+                .processes()
+                .values()
+                .filter_map(|p| Some((p.name().to_str()?.to_string(), **p.user_id()?)))
+                .collect();
+            snap.logins = Some(crate::who::logins(&procs));
+            snap.desktop = Some(desktop::read());
+            snap.jobs = Some(crate::jobs::recent());
+        }
         snap
     }
 

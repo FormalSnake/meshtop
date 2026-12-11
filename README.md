@@ -107,6 +107,7 @@ meshtop snapshot         # one reading of this machine, pretty JSON
 meshtop agent -i 1       # JSON lines on stdout, what the TUI runs over ssh
 meshtop who              # each account on this machine and what it runs
 meshtop reap             # what agent sessions left behind; --apply to close it
+meshtop watch            # the mesh as JSON lines for another program, see docs/watch.md
 ```
 
 | Key | |

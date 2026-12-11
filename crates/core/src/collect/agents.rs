@@ -14,6 +14,7 @@ struct Found<'a> {
     mem: u64,
     pid: u32,
     uid: Option<u32>,
+    started: u64,
 }
 
 /// Coding agents on this machine, by process name and working directory.
@@ -34,6 +35,7 @@ pub fn read(sys: &System, names: &HashMap<u32, String>) -> Vec<Agent> {
             mem: p.memory(),
             pid: p.pid().as_u32(),
             uid,
+            started: p.start_time() * 1000,
         });
     }
     for procs in by_cwd.values_mut() {
@@ -53,6 +55,7 @@ pub fn read(sys: &System, names: &HashMap<u32, String>) -> Vec<Agent> {
                 pid: Some(f.pid),
                 user: user(f.uid),
                 uid: f.uid,
+                started: Some(f.started),
             });
         }
     }
