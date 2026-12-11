@@ -32,14 +32,41 @@ pub fn from_sockets(sockets: impl IntoIterator<Item = (IpAddr, u16)>) -> Vec<Lis
         .collect()
 }
 
-/// macOS hides root's sockets (launchd holds Screen Sharing's) from a
-/// per-process walk, so ask `netstat`, which lists every socket.
+/// macOS hides root's sockets from a per-process walk, and since macOS 27
+/// `netstat` lists no inet sockets to a normal user either. Screen Sharing's
+/// socket is launchd's, so its job says whether it listens; `netstat` still
+/// covers other servers on older releases.
 #[cfg(target_os = "macos")]
 pub fn read() -> Vec<Listener> {
-    let Ok(out) = std::process::Command::new("/usr/sbin/netstat").args(["-an", "-p", "tcp"]).output() else {
+    use std::process::Command;
+    let mut sockets = Command::new("/usr/sbin/netstat")
+        .args(["-an", "-p", "tcp"])
+        .output()
+        .map(|o| parse_netstat(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default();
+    if let Ok(o) = Command::new("/bin/launchctl").args(["print", "system/com.apple.screensharing"]).output()
+        && o.status.success()
+    {
+        sockets.extend(screen_sharing(&String::from_utf8_lossy(&o.stdout)));
+    }
+    from_sockets(sockets)
+}
+
+/// The `vnc-server` (5900) socket in `launchctl print` of Screen Sharing's
+/// job. The job is only loaded while Screen Sharing or Remote Management is
+/// on, and listens on every address unless a node name pins it.
+#[cfg(any(target_os = "macos", test))]
+fn screen_sharing(text: &str) -> Vec<(IpAddr, u16)> {
+    if !text.lines().any(|l| l.trim() == "service name = vnc-server") {
         return Vec::new();
+    }
+    let node = text.lines().find_map(|l| l.trim().strip_prefix("node name = ")).map(str::trim);
+    let addr: IpAddr = match node {
+        Some("localhost") => std::net::Ipv4Addr::LOCALHOST.into(),
+        Some(n) => n.parse().unwrap_or(std::net::Ipv6Addr::UNSPECIFIED.into()),
+        None => std::net::Ipv6Addr::UNSPECIFIED.into(),
     };
-    from_sockets(parse_netstat(&String::from_utf8_lossy(&out.stdout)))
+    vec![(addr, 5900)]
 }
 
 /// `tcp46  0  0  *.5900  *.*  LISTEN`: the local address is `addr.port`,
@@ -98,6 +125,19 @@ mod tests {
                 Listener { protocol: "vnc".into(), port: 5901, loopback_only: true },
             ]
         );
+    }
+
+    #[test]
+    fn screen_sharing_from_its_launchd_job() {
+        let text = "system/com.apple.screensharing = {\n\tstate = not running\n\tsockets = {\n\t\t\"Listener\" = {\n\t\t\ttype = stream\n\t\t\tservice name = vnc-server\n\t\t\tsockets = {\n\t\t\t\t15 (no bytes to read)\n\t\t\t}\n\t\t}\n\t}\n}\n";
+        assert_eq!(
+            from_sockets(screen_sharing(text)),
+            vec![Listener { protocol: "vnc".into(), port: 5900, loopback_only: false }]
+        );
+        let pinned =
+            text.replace("service name = vnc-server", "service name = vnc-server\n\t\t\tnode name = localhost");
+        assert!(from_sockets(screen_sharing(&pinned))[0].loopback_only);
+        assert!(screen_sharing("system/com.apple.other = {\n}\n").is_empty());
     }
 
     #[test]

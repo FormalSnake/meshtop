@@ -117,23 +117,32 @@ are Unix ms. A job's env and notify URL are never sent.
 ### Endpoint
 
 ```json
-{"protocol": "vnc", "port": 5900, "access": "direct", "address": "mbp14.local", "sshAlias": "mbp14", "user": "kyandesutter"}
+{"protocol": "vnc", "port": 5900, "access": "direct", "address": "mbp14.local", "remoteAddress": "mbp14.local", "sshAlias": "mbp14", "user": "kyandesutter"}
 ```
 
 | field | |
 |---|---|
 | `protocol` | `vnc` (macOS Screen Sharing, wayvnc, x11vnc, TigerVNC: ports 5900 to 5909) or `rdp` (Windows, GNOME Remote Desktop, xrdp: 3389) |
 | `port` | the port on the host |
-| `access` | `direct`: `address:port` answers from this machine. `ssh-tunnel`: the server listens on the host's loopback only, or does not answer from here; forward a local port with `ssh -N -L <local>:127.0.0.1:<port> <sshAlias>` and connect to `127.0.0.1:<local>`. `local`: the server is on this machine |
-| `address` | where to connect for `direct`, else null |
-| `sshAlias` | the alias that reaches the host in its current OS; a tunnel through it works for `direct` endpoints too |
-| `user` | the account `sshAlias` logs in as, which is the account to sign in to the desktop with |
+| `access` | as seen from the machine running `meshtop watch`. `direct`: `address:port` answers from there. `ssh-tunnel`: the server listens on the host's loopback only, or does not answer from there; forward a local port with `ssh -N -L <local>:127.0.0.1:<port> <sshAlias>` and connect to `127.0.0.1:<local>` |
+| `address` | where the machine running `meshtop watch` connects for `direct`, else null. For the host it runs on (`local: true`) this is `127.0.0.1` |
+| `remoteAddress` | where another machine on the network connects directly (for the local host, its name as `ssh -G <sshAlias>` resolves it); null when only a tunnel reaches the server |
+| `sshAlias` | the alias that reaches the host in its current OS, from other machines too: the local host gets its registry alias even though its `via` is null. A tunnel through it works for `direct` endpoints as well |
+| `user` | the account `sshAlias` logs in as (for the local host, the account `meshtop watch` runs as), which is the account to sign in to the desktop with |
+
+A client on another machine than the one running `meshtop watch` uses
+`remoteAddress`, or a tunnel through `sshAlias` when it is null; `address`
+and `access` only hold for the machine running `meshtop watch`. Versions
+before this field could send `access: "local"` for the local host; treat it
+as `direct` to `127.0.0.1`.
 
 No password, key or other secret is ever emitted, nor where one is kept: the
 consumer asks the user for the desktop password.
 
 How it is found: the host's agent lists its listening sockets on those ports
-(nothing connects to them there). This machine then opens one TCP connection
+(nothing connects to them there). On macOS that is launchd's Screen Sharing
+job (`launchctl print system/com.apple.screensharing`), since macOS 27 hides
+other users' sockets from `netstat`. This machine then opens one TCP connection
 to `address:port` to tell `direct` from `ssh-tunnel`, at most every two
 minutes per endpoint. A host without a listener list (Windows, which runs no
 meshtop agent, or a host on an older meshtop) is offered only a port that

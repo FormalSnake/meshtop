@@ -56,10 +56,13 @@ const FIRST_WAIT: Duration = Duration::from_secs(10);
 struct Endpoint {
     protocol: String,
     port: u16,
-    /// direct, ssh-tunnel or local.
+    /// direct or ssh-tunnel, as seen from the machine running watch.
     access: &'static str,
-    /// Where to connect when `access` is direct.
+    /// Where that machine connects when `access` is direct.
     address: Option<String>,
+    /// Where another machine on the network connects directly; null when
+    /// only a tunnel through `ssh_alias` reaches the server.
+    remote_address: Option<String>,
     /// The ssh destination that reaches the host now; tunnel to
     /// 127.0.0.1:<port> through it.
     ssh_alias: Option<String>,
@@ -124,7 +127,17 @@ pub fn run(args: WatchArgs, config_path: Option<PathBuf>) -> Result<i32> {
         .collect();
     for (name, def) in registry.iter().flat_map(|f| &f.hosts) {
         if !list.iter().any(|h| &h.name == name) {
-            list.push(Host::new(name.clone(), None, None, hosts::is_local(name, def), false));
+            list.push(Host::new(name.clone(), None, Some(name.clone()), hosts::is_local(name, def), false));
+        }
+    }
+    // Other machines reach this one by its registry alias for the OS it runs.
+    for h in list.iter_mut().filter(|h| h.local) {
+        let mode = registry
+            .as_ref()
+            .and_then(|f| f.hosts.get(&h.name))
+            .and_then(|d| d.modes.iter().find(|m| m.os == hosts::local_os()).map(|m| m.ssh.clone()));
+        if mode.is_some() {
+            h.destination = mode;
         }
     }
 
@@ -150,7 +163,7 @@ impl Host {
         Self {
             name,
             role,
-            destination: if local { None } else { destination },
+            destination,
             local,
             agent: streamed.then_some(Agent::Connecting),
             seen: None,
@@ -239,7 +252,9 @@ impl Host {
     fn desktop_input(&self, interval: Duration) -> DesktopIn {
         let state = self.state(interval);
         let os = self.os(interval);
-        let alias = self.alias();
+        // The local host has no `via`; its endpoints name the alias other
+        // machines use.
+        let alias = if self.local { self.destination.clone() } else { self.alias() };
         let listeners = self.listeners.clone().filter(|_| self.live(interval));
         let key = format!("{state}|{os:?}|{alias:?}|{listeners:?}");
         DesktopIn { name: self.name.clone(), key, local: self.local, os, alias, listeners }
@@ -431,7 +446,17 @@ impl Watcher {
             let lines = if snapshot_sent {
                 self.changes()
             } else {
-                let settled = registry_seen && self.hosts.iter().all(|h| h.state(self.interval) != "connecting");
+                // The registry can call a host online before its agent's
+                // first reading; wait for that reading unless it is offline.
+                let settled = registry_seen
+                    && self.hosts.iter().all(|h| match h.state(self.interval) {
+                        "connecting" => false,
+                        "offline" => true,
+                        _ => {
+                            !matches!(h.agent, Some(Agent::Connecting))
+                                && h.desktop_for.as_deref() == Some(h.desktop_input(self.interval).key.as_str())
+                        }
+                    });
                 if !settled && start.elapsed() < FIRST_WAIT {
                     continue;
                 }
@@ -588,15 +613,18 @@ fn endpoints(i: &DesktopIn) -> Vec<Endpoint> {
         return Vec::new();
     }
     if i.local {
+        let (hostname, _) = i.alias.as_deref().map(ssh_target).unwrap_or_default();
         return candidates
             .into_iter()
+            // Only what the host's own listener list confirms.
             .filter(|c| c.2.is_some())
-            .map(|(protocol, port, _)| Endpoint {
+            .map(|(protocol, port, loopback_only)| Endpoint {
                 protocol,
                 port,
-                access: "local",
+                access: "direct",
                 address: Some("127.0.0.1".into()),
-                ssh_alias: None,
+                remote_address: hostname.clone().filter(|_| !loopback_only.unwrap_or(true)),
+                ssh_alias: i.alias.clone(),
                 user: Some(meshtop_core::users::current().name),
             })
             .collect();
@@ -615,6 +643,7 @@ fn endpoints(i: &DesktopIn) -> Vec<Endpoint> {
                 port,
                 access: if direct { "direct" } else { "ssh-tunnel" },
                 address: if direct { hostname.clone() } else { None },
+                remote_address: if direct { hostname.clone() } else { None },
                 ssh_alias: Some(alias.clone()),
                 user: user.clone(),
             })
