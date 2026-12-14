@@ -37,8 +37,9 @@ within a version. A rename or removal bumps `schemaVersion`.
 
 | `type` | when | payload |
 |---|---|---|
-| `snapshot` | first line, once every host has answered or failed (10s at most) | `hosts`: every host, `intervalMs`, `meshtop` (its version), `at` |
+| `snapshot` | first line, once every host has answered or failed (10s at most) | `hosts`: every host, `links`, `intervalMs`, `meshtop` (its version), `at` |
 | `host` | a host changed | `host`: the complete new state of that host, `at` |
+| `links` | the connections between hosts changed | `links`: the complete new list, `at` |
 
 A `host` line replaces everything known about the host with that `name`;
 there are no partial updates and no removal lines (the host list comes from
@@ -53,6 +54,20 @@ registry roles and holds. A change only to figures (`cpu`, `load`, `memory`,
 `swap`, `disks`, `uptime`, `seenAt`, an agent's `cpu`, `mem` and its
 `working`/`idle` state, `registry.observedAt`) goes out at most every
 `--every` seconds. With four hosts that is a few lines per second at most.
+
+The `gpus` and `net` figures follow the same rule. A `links` line goes out
+when the list differs from the last one sent, at most every `--every`
+seconds, since session counts move as connections open and close.
+
+### Link
+
+`{client, server, kinds}`: established TCP connections from `client` to a
+port `server` listens on, merged from whichever end reported them, as the
+TUI's map draws them. `kinds` counts them by what they are: `ssh`,
+`nix build`, `syncthing`, `rdp`, `vnc`, `sunshine`, `git`, `http`, a port
+label from config.toml, or the server process name (`:<port>` when unknown).
+Only hosts whose agent streams contribute; connections to addresses outside
+the mesh are left out.
 
 ## Host
 
@@ -78,6 +93,8 @@ report the field. An empty array means known to be none.
 | `load` | [1m, 5m, 15m] or null | |
 | `memory`, `swap` | `{used, total}` bytes or null | |
 | `disks` | `[{mount, used, total}]` or null | one entry per pool, `/` first |
+| `gpus` | `[{name, util, memUsed, memTotal}]` or null | `util` percent; memory in bytes, null where the driver does not say. Empty on a machine without a GPU |
+| `net` | `{rx, tx}` or null | bytes per second, summed over physical interfaces |
 | `logins` | `[Login]` or null | who is logged in |
 | `agents` | `[Agent]` or null | coding agent processes, by pid |
 | `jobs` | `[Job]` or null | running jobs and those that ended in the last 24h, newest first, at most 30 |

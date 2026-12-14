@@ -5,6 +5,7 @@
 //! probe shares the cache and cadence of `hosts status`. The contract is in
 //! docs/watch.md.
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
@@ -16,11 +17,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use clap::Args;
+use meshtop_core::config::Config;
 use meshtop_core::hosts::{self, HostStatus, HostsFile, Reach};
 use meshtop_core::model::{Listener, Snapshot};
 use meshtop_core::registry::Registry;
 use meshtop_core::source::{self, Update};
-use meshtop_core::{config, jobs, paths, who};
+use meshtop_core::{config, jobs, paths, topo, who};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -153,7 +155,8 @@ pub fn run(args: WatchArgs, config_path: Option<PathBuf>) -> Result<i32> {
     drop(src_tx);
     let (tx, rx) = mpsc::channel();
 
-    let code = Watcher { hosts: list, registry, interval, every, tx }.run(src_rx, rx, args.once);
+    let code =
+        Watcher { hosts: list, registry, interval, every, tx, config, links_sent: None }.run(src_rx, rx, args.once);
     children.kill_all();
     code
 }
@@ -301,6 +304,8 @@ impl Host {
             "memory": snap.map(|s| json!({ "used": s.mem_used, "total": s.mem_total })),
             "swap": snap.map(|s| json!({ "used": s.swap_used, "total": s.swap_total })),
             "disks": snap.map(|s| s.disks.iter().map(|d| json!({ "mount": d.mount, "used": d.used, "total": d.total })).collect::<Vec<_>>()),
+            "gpus": snap.map(|s| s.gpus.iter().map(|g| json!({ "name": g.name, "util": round(g.util as f64, 1), "memUsed": g.mem_used, "memTotal": g.mem_total })).collect::<Vec<_>>()),
+            "net": snap.map(|s| json!({ "rx": s.rx, "tx": s.tx })),
             "logins": self.logins.as_ref().filter(|_| live),
             "agents": agents,
             "jobs": self.jobs.as_ref().filter(|_| live),
@@ -319,6 +324,13 @@ impl Host {
     }
 }
 
+fn links_json<'a>(edges: &BTreeMap<(usize, usize), BTreeMap<String, usize>>, name: impl Fn(usize) -> &'a str) -> Value {
+    edges
+        .iter()
+        .map(|(&(client, server), kinds)| json!({ "client": name(client), "server": name(server), "kinds": kinds }))
+        .collect()
+}
+
 fn round(v: f64, places: i32) -> f64 {
     let f = 10f64.powi(places);
     (v * f).round() / f
@@ -329,7 +341,7 @@ fn round(v: f64, places: i32) -> f64 {
 fn shape(view: &Value) -> Value {
     let mut v = view.clone();
     if let Some(o) = v.as_object_mut() {
-        for k in ["seenAt", "uptime", "cpu", "load", "memory", "swap", "disks"] {
+        for k in ["seenAt", "uptime", "cpu", "load", "memory", "swap", "disks", "gpus", "net"] {
             o.remove(k);
         }
         if let Some(r) = o.get_mut("registry").and_then(Value::as_object_mut) {
@@ -353,6 +365,8 @@ struct Watcher {
     interval: Duration,
     every: Duration,
     tx: Sender<Msg>,
+    config: Config,
+    links_sent: Option<(Value, Instant)>,
 }
 
 impl Watcher {
@@ -510,6 +524,8 @@ impl Watcher {
 
     fn snapshot(&mut self) -> Value {
         let now = Instant::now();
+        let links = self.links();
+        self.links_sent = Some((links.clone(), now));
         let views: Vec<Value> = self
             .hosts
             .iter_mut()
@@ -526,7 +542,17 @@ impl Watcher {
             "at": paths::now_ms(),
             "intervalMs": self.interval.as_millis() as u64,
             "hosts": views,
+            "links": links,
         })
+    }
+
+    /// Connections between hosts of the mesh, grouped by (client, server)
+    /// the way the TUI's map draws them.
+    fn links(&self) -> Value {
+        let snaps: Vec<Option<&Snapshot>> =
+            self.hosts.iter().map(|h| h.snap.as_ref().filter(|_| h.live(self.interval))).collect();
+        let edges = topo::build(&snaps, &self.config).edges();
+        links_json(&edges, |i| self.hosts[i].name.as_str())
     }
 
     fn changes(&mut self) -> Vec<Value> {
@@ -547,6 +573,18 @@ impl Watcher {
                 }));
                 h.sent = Some((s, v, Instant::now()));
             }
+        }
+        let links = self.links();
+        // Connection counts move as sessions open and close, so a change
+        // waits for `every` like the figures do.
+        if self.links_sent.as_ref().is_some_and(|(l, at)| *l != links && at.elapsed() >= self.every) {
+            lines.push(json!({
+                "type": "links",
+                "schemaVersion": SCHEMA_VERSION,
+                "at": paths::now_ms(),
+                "links": links.clone(),
+            }));
+            self.links_sent = Some((links, Instant::now()));
         }
         lines
     }
@@ -664,6 +702,53 @@ mod tests {
         assert_eq!(shape(&a), shape(&b));
         assert_eq!(shape(&b), shape(&c));
         assert_ne!(shape(&c), shape(&d));
+    }
+
+    #[test]
+    fn gpu_and_network_figures_are_not_a_shape_change() {
+        let a = json!({ "name": "g815", "gpus": [{ "name": "RTX 4070", "util": 3.0, "memUsed": 1, "memTotal": 8 }], "net": { "rx": 10, "tx": 20 } });
+        let b = json!({ "name": "g815", "gpus": [{ "name": "RTX 4070", "util": 97.0, "memUsed": 6, "memTotal": 8 }], "net": { "rx": 9000, "tx": 3 } });
+        assert_eq!(shape(&a), shape(&b));
+    }
+
+    #[test]
+    fn a_links_line_goes_out_only_when_the_edges_change() {
+        use meshtop_core::model::Conn;
+        let (mac, g815) = ("100.75.60.102", "100.114.32.78");
+        let ssh = |local: (&str, u16), remote: (&str, u16)| Conn {
+            local: local.0.parse().unwrap(),
+            local_port: local.1,
+            remote: remote.0.parse().unwrap(),
+            remote_port: remote.1,
+            process: Some("ssh".into()),
+            uid: Some(1000),
+        };
+        let up = |name: &str, addr: &str, conns: Vec<Conn>| {
+            let mut h = Host::new(name.into(), None, Some(name.into()), false, true);
+            h.agent = Some(Agent::Up);
+            h.seen = Some(Instant::now());
+            h.snap = Some(Snapshot { addrs: vec![addr.parse().unwrap()], conns, ..Default::default() });
+            h
+        };
+        let (tx, _rx) = mpsc::channel();
+        let mut w = Watcher {
+            hosts: vec![up("g815", g815, vec![ssh((g815, 46052), (mac, 22))]), up("mbp14", mac, vec![])],
+            registry: None,
+            interval: Duration::from_secs(1),
+            every: Duration::ZERO,
+            tx,
+            config: Config::default(),
+            links_sent: None,
+        };
+        let snapshot = w.snapshot();
+        assert_eq!(snapshot["links"], json!([{ "client": "g815", "server": "mbp14", "kinds": { "ssh": 1 } }]));
+        assert!(w.changes().is_empty());
+
+        w.hosts[0].snap.as_mut().unwrap().conns.clear();
+        let lines = w.changes();
+        assert_eq!(lines.len(), 1);
+        assert_eq!((lines[0]["type"].as_str(), &lines[0]["links"]), (Some("links"), &json!([])));
+        assert!(w.changes().is_empty());
     }
 
     #[test]
