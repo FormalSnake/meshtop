@@ -246,7 +246,9 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) {
                     // The two directions of a pair bow to opposite sides.
                     let bow = if a > b && edges.contains_key(&(b, a)) { -0.12 } else { 0.12 };
                     let selected = a == app.selected || b == app.selected;
-                    Link3::new(nodes[a], nodes[b], bow, &scene, kinds, selected)
+                    let ((ax, az), (bx, bz)) = (floor_coords(a, n), floor_coords(b, n));
+                    let travel = (bx - ax).hypot(bz - az);
+                    Link3::new(nodes[a], nodes[b], bow, travel, &scene, kinds, selected)
                 })
                 .collect();
             for link in &links {
@@ -382,13 +384,16 @@ const LINK_STEPS: usize = 40;
 struct Link3 {
     path: Vec<(f64, f64)>,
     kinds: Vec<(String, usize)>,
-    len: f64,
+    /// The distance between the two hosts on the floor. Packet phase is the clock times a speed,
+    /// so the speed must not follow the edge's real length: that moves with CPU load, and after
+    /// an hour a small change in it throws every packet many laps ahead.
+    travel: f64,
     /// Touches the selected host, the only links that get a label.
     selected: bool,
 }
 
 impl Link3 {
-    fn new(a: V3, b: V3, bow: f64, sc: &Scene, kinds: &BTreeMap<String, usize>, selected: bool) -> Self {
+    fn new(a: V3, b: V3, bow: f64, travel: f64, sc: &Scene, kinds: &BTreeMap<String, usize>, selected: bool) -> Self {
         let d = V3 { x: b.x - a.x, y: b.y - a.y, z: b.z - a.z };
         let len = (d.x * d.x + d.y * d.y + d.z * d.z).sqrt();
         // Sideways in view space, perpendicular to the edge on screen.
@@ -405,7 +410,7 @@ impl Link3 {
                 (x, y)
             })
             .collect();
-        Self { path, kinds: kinds.iter().map(|(k, n)| (k.clone(), *n)).collect(), len, selected }
+        Self { path, kinds: kinds.iter().map(|(k, n)| (k.clone(), *n)).collect(), travel, selected }
     }
 
     fn dominant(&self) -> Color {
@@ -424,9 +429,9 @@ impl Link3 {
     }
 
     /// One packet per kind, client to server, so a busy edge visibly carries
-    /// more. Packets keep the same speed on long and short edges.
+    /// more. Packets keep about the same speed on long and short edges.
     fn packets(&self, ctx: &mut Context, clock: f64) {
-        let speed = 0.35 / self.len.max(0.3);
+        let speed = 0.35 / self.travel.max(0.3);
         for (k, (kind, _)) in self.kinds.iter().enumerate() {
             let t = 0.1 + 0.8 * (clock * speed + k as f64 / self.kinds.len() as f64).fract();
             let trail: Vec<(f64, f64)> = (1..=4).map(|j| self.at(t - j as f64 * 0.015)).collect();
