@@ -96,6 +96,7 @@ if CommandLine.arguments.contains("--request-access") {
   exit(0)
 }
 let synthetic = ProcessInfo.processInfo.environment["MESHTOP_DESKTOP_SOURCE"] == "synthetic"
+atexit { DisplayModes.restore() }
 let server = Server(synthetic: synthetic)
 let arguments = CommandLine.arguments
 // A socket of the caller's choosing is for measuring with the drawn desktop; the real screen is

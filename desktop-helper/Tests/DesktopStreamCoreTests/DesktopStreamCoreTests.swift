@@ -49,7 +49,35 @@ private struct Link {
   }
 }
 
+final class CaptureTests: XCTestCase {
+  func testResizeDuringStartAndUpdateAppliesOnlyTheLatestSize() {
+    var capture = CaptureSize(width: 800, height: 600)
+    XCTAssertNil(capture.resize(width: 600, height: 800))
+    XCTAssertNil(capture.resize(width: 900, height: 1200))
+    XCTAssertEqual(capture.completed(), .init(width: 900, height: 1200))
+    XCTAssertNil(capture.resize(width: 1200, height: 900))
+    XCTAssertEqual(capture.completed(), .init(width: 1200, height: 900))
+    XCTAssertNil(capture.completed())
+    XCTAssertEqual(capture.resize(width: 800, height: 600), .init(width: 800, height: 600))
+  }
+}
+
 final class RateControllerTests: XCTestCase {
+  func testResizeKeepsOutstandingKeyFrameUntilAcknowledged() {
+    var controller = RateController(pixels: 1_000_000)
+    var link = Link(bitsPerSecond: 2_500_000, roundTrip: 0.06)
+    controller.frameSent(sequence: 7, bytes: 150_000, now: 0)
+    link.send(sequence: 7, bytes: 150_000, now: 0)
+    for step in 1...20 {
+      controller.resize(pixels: 800 * (600 + step))
+      XCTAssertFalse(controller.canSend(now: Double(step) / 100))
+    }
+    let ack = link.pending[0]
+    controller.acknowledged(sequence: ack.sequence, decodeQueue: 0, now: ack.ackAt)
+    XCTAssertTrue(controller.canSend(now: ack.ackAt))
+    XCTAssertEqual(controller.baseDelay, ack.ackAt)
+  }
+
   private func run(bitsPerSecond: Double, roundTrip: Double, seconds: Double, pixels: Int = 1_600 * 1_200)
     -> (controller: RateController, worstDelay: Double, frames: Int)
   {

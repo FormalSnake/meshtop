@@ -25,11 +25,11 @@ public struct RateController {
   static let motionBitsPerPixel = 0.022
   static let largeFrameBytes = 24_000
 
-  public let ceiling: Int
+  public var ceiling: Int { min(25_000_000, max(2_000_000, Int(Double(pixels) * 60 * 0.07))) }
   public private(set) var bitrate: Int
   public private(set) var baseDelay: Double?
 
-  private let pixels: Int
+  private var pixels: Int
   private let maxFps: Int
   private var fpsCap: Int
   private var inflight: [(sequence: UInt32, bytes: Int, sentAt: Double)] = []
@@ -47,14 +47,16 @@ public struct RateController {
   private var busyAcks = 0
   private var calmSince: Double?
 
-  /// `startingAt` carries the rate a session had already found over to a new picture size.
-  public init(pixels: Int, maxFps: Int = 60, startingAt known: Int? = nil) {
+  public init(pixels: Int, maxFps: Int = 60) {
     self.pixels = max(1, pixels)
     self.maxFps = maxFps
     fpsCap = maxFps
-    ceiling = min(25_000_000, max(2_000_000, Int(Double(pixels) * 60 * 0.07)))
-    bitrate = min(ceiling, max(RateController.floor, known ?? 1_500_000))
-    slowStart = known == nil
+    bitrate = 1_500_000
+  }
+
+  public mutating func resize(pixels: Int) {
+    self.pixels = max(1, pixels)
+    bitrate = min(ceiling, bitrate)
   }
 
   public var inflightFrames: Int { inflight.count }

@@ -3,6 +3,7 @@ import CoreGraphics
 import CoreMedia
 import CoreText
 import CoreVideo
+import DesktopStreamCore
 import Foundation
 import IOKit.pwr_mgt
 import ScreenCaptureKit
@@ -94,47 +95,85 @@ final class ScreenCapture: NSObject, FrameSource, SCStreamOutput, SCStreamDelega
     return configuration
   }
 
+  private var size: CaptureSize?
+
   func start(display: CGDirectDisplayID, width: Int, height: Int, completion: @escaping (CaptureFailure?) -> Void) {
-    start(display: display, width: width, height: height, attemptsLeft: 40, completion: completion)
+    queue.async {
+      self.size = CaptureSize(width: width, height: height)
+      self.find(display, width: width, height: height, attemptsLeft: 40, completion: completion)
+    }
   }
 
-  private func start(
-    display: CGDirectDisplayID, width: Int, height: Int, attemptsLeft: Int, completion: @escaping (CaptureFailure?) -> Void
+  private func find(
+    _ display: CGDirectDisplayID, width: Int, height: Int, attemptsLeft: Int, completion: @escaping (CaptureFailure?) -> Void
   ) {
+    guard size != nil else { return }
     SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { content, error in
-      guard let content else { return completion(error.map(CaptureFailure.init) ?? CaptureFailure("no shareable content")) }
-      guard let target = content.displays.first(where: { $0.displayID == display }) else {
-        // A display that was asleep is listed once it has woken, which took 7 s on a session in
-        // the background.
-        guard attemptsLeft > 0 else { return completion(CaptureFailure("display \(display) is asleep or gone")) }
-        return self.queue.asyncAfter(deadline: .now() + 0.3) {
-          self.start(display: display, width: width, height: height, attemptsLeft: attemptsLeft - 1, completion: completion)
+      self.queue.async {
+        guard self.size != nil else { return }
+        guard let content else { return completion(error.map(CaptureFailure.init) ?? CaptureFailure("no shareable content")) }
+        guard let target = content.displays.first(where: { $0.displayID == display }) else {
+          // A sleeping display can take seven seconds to appear after wake.
+          guard attemptsLeft > 0 else { return completion(CaptureFailure("display \(display) is asleep or gone")) }
+          return self.queue.asyncAfter(deadline: .now() + 0.3) {
+            self.find(display, width: width, height: height, attemptsLeft: attemptsLeft - 1, completion: completion)
+          }
         }
-      }
-      let stream = SCStream(
-        filter: SCContentFilter(display: target, excludingWindows: []),
-        configuration: ScreenCapture.configuration(width: width, height: height), delegate: self)
-      do {
-        try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: self.queue)
-      } catch {
-        return completion(CaptureFailure(error))
-      }
-      stream.startCapture { error in
-        if error == nil { self.stream = stream }
-        completion(error.map(CaptureFailure.init))
+        let stream = SCStream(
+          filter: SCContentFilter(display: target, excludingWindows: []),
+          configuration: ScreenCapture.configuration(width: width, height: height), delegate: self)
+        do {
+          try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: self.queue)
+        } catch {
+          return completion(CaptureFailure(error))
+        }
+        stream.startCapture { error in
+          self.queue.async {
+            guard self.size != nil else {
+              if error == nil { stream.stopCapture { _ in } }
+              return
+            }
+            if let error { return completion(CaptureFailure(error)) }
+            self.stream = stream
+            let next = self.size?.completed()
+            self.update(next)
+            completion(nil)
+          }
+        }
       }
     }
   }
 
   func resize(width: Int, height: Int) {
-    stream?.updateConfiguration(ScreenCapture.configuration(width: width, height: height)) { _ in }
+    queue.async {
+      let next = self.size?.resize(width: width, height: height)
+      self.update(next)
+    }
+  }
+
+  private func update(_ next: CaptureSize.Size?) {
+    guard let next, let stream else { return }
+    stream.updateConfiguration(ScreenCapture.configuration(width: next.width, height: next.height)) { error in
+      self.queue.async {
+        guard self.size != nil else { return }
+        if let error {
+          self.onStop?(CaptureFailure(error))
+          return
+        }
+        let pending = self.size?.completed()
+        self.update(pending)
+      }
+    }
   }
 
   func stop() {
-    onFrame = nil
-    onStop = nil
-    stream?.stopCapture { _ in }
-    stream = nil
+    queue.async {
+      self.size = nil
+      self.onFrame = nil
+      self.onStop = nil
+      self.stream?.stopCapture { _ in }
+      self.stream = nil
+    }
   }
 
   func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -149,7 +188,7 @@ final class ScreenCapture: NSObject, FrameSource, SCStreamOutput, SCStreamDelega
   }
 
   func stream(_ stream: SCStream, didStopWithError error: Error) {
-    onStop?(CaptureFailure(error))
+    queue.async { self.onStop?(CaptureFailure(error)) }
   }
 }
 
@@ -233,9 +272,9 @@ final class CompositeSource: FrameSource {
   }
 
   func stop() {
-    onFrame = nil
-    onStop = nil
     queue.async {
+      self.onFrame = nil
+      self.onStop = nil
       for source in self.sources { source.stop() }
       self.sources = []
       self.latest = []
@@ -342,9 +381,11 @@ final class SyntheticSource: FrameSource {
   }
 
   func stop() {
-    onFrame = nil
-    timer?.cancel()
-    timer = nil
+    queue.async {
+      self.onFrame = nil
+      self.timer?.cancel()
+      self.timer = nil
+    }
   }
 
   private func prepare(width: Int, height: Int) {

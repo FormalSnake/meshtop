@@ -48,7 +48,7 @@ final class Session {
   private var displays: [HostDisplay] = []
   private var target: Target?
   private var fellBack = false
-  private var originalModes: [CGDirectDisplayID: (width: Int, height: Int)] = [:]
+  private let viewer = UUID()
   private var base = (width: 0, height: 0)
   private var controller = RateController(pixels: 1)
   private var plan = RateController.Plan(bitrate: RateController.floor, fps: 30, scale: 1)
@@ -141,6 +141,7 @@ final class Session {
     timer?.cancel()
     source?.stop()
     source = nil
+    if !synthetic { DisplayModes.update(viewer: viewer) }
     encoder = nil
     pending = nil
     lastBuffer = nil
@@ -204,27 +205,20 @@ final class Session {
   /// Brings the display, its mode, the capture and the encoder in line with what was asked.
   private func reconcile() {
     guard let request, !displays.isEmpty else { return }
-    let find = { self.displays.first { $0.info.id == request.display } }
-    let next: Target
-    if request.display == allDisplays, displays.count > 1 {
-      fellBack = false
-      next = Target(all: displays)
-    } else {
-      var single = find() ?? displays[0]
-      fellBack = request.display != nil && request.display != allDisplays && find() == nil
-      if !synthetic {
-        let wanted = request.mode.map { (width: $0.width, height: $0.height) } ?? originalModes[single.id]
-        if let wanted, wanted != (single.info.width, single.info.height) {
-          if originalModes[single.id] == nil { originalModes[single.id] = (single.info.width, single.info.height) }
-          if Displays.setMode(single.id, width: wanted.width, height: wanted.height) {
-            displays = Displays.list()
-            send(encodeJSON(.displays, DisplaysChanged(displays: displays.map(\.info))))
-            single = displays.first { $0.id == single.id } ?? single
-          }
-        }
+    let all = request.display == allDisplays
+    let selected = displays.first { $0.info.id == request.display }
+    fellBack = request.display != nil && !all && selected == nil
+    let id = (selected ?? displays[0]).id
+    if !synthetic, DisplayModes.update(viewer: viewer, display: id, mode: all || fellBack ? nil : request.mode) {
+      let fresh = Displays.list()
+      if !fresh.isEmpty {
+        displays = fresh
+        send(encodeJSON(.displays, DisplaysChanged(displays: displays.map(\.info))))
       }
-      next = Target(single)
     }
+    let next = all && displays.count > 1
+      ? Target(all: displays)
+      : Target(displays.first { $0.id == id } ?? displays[0])
     target = next
     let pixelWidth = next.pixelWidth
     let pixelHeight = next.pixelHeight
@@ -240,9 +234,8 @@ final class Session {
     factor = min(factor, 4096 / pixelWidth, 2304 / pixelHeight)
     let size = (width: Session.even(pixelWidth * factor), height: Session.even(pixelHeight * factor))
     if size != base {
-      let known = base.width == 0 ? nil : controller.bitrate
       base = size
-      controller = RateController(pixels: size.width * size.height, startingAt: known)
+      controller.resize(pixels: size.width * size.height)
       plan = controller.plan(now: now())
     }
     applyGeometry()
@@ -254,7 +247,8 @@ final class Session {
     let width = Session.even(Double(base.width) * plan.scale)
     let height = Session.even(Double(base.height) * plan.scale)
     let resized = encoder?.width != width || encoder?.height != height
-    if resized {
+    let replaced = source == nil || sourceLayout != target.layout
+    if resized || replaced {
       guard let next = Encoder(width: width, height: height, fps: plan.fps, bitrate: plan.bitrate) else {
         return refuse("encoder")
       }
@@ -265,7 +259,7 @@ final class Session {
       pending = nil
       lastBuffer = nil
     }
-    if source == nil || sourceLayout != target.layout {
+    if replaced {
       source?.stop()
       let synthetic = synthetic
       let one: () -> FrameSource = { synthetic ? SyntheticSource() : ScreenCapture() }
@@ -281,20 +275,30 @@ final class Session {
                 x: ($0.bounds.minX - bounds.minX) / bounds.width, y: ($0.bounds.minY - bounds.minY) / bounds.height,
                 width: $0.bounds.width / bounds.width, height: $0.bounds.height / bounds.height))
           }, make: one)
-      next.onFrame = { [weak self] buffer, micros in self?.queue.async { self?.captured(buffer, micros) } }
-      next.onStop = { [weak self] failure in self?.queue.async { self?.failed(failure, stopped: true) } }
+      next.onFrame = { [weak self, weak next] buffer, micros in
+        self?.queue.async {
+          guard let self, let next, self.source === next else { return }
+          self.captured(buffer, micros)
+        }
+      }
+      next.onStop = { [weak self, weak next] failure in
+        self?.queue.async {
+          guard let self, let next, self.source === next else { return }
+          self.failed(failure, stopped: true)
+        }
+      }
       source = next
       sourceLayout = target.layout
-      // A picture of the layout before this one must not be sharpened into the new stream.
-      pending = nil
-      lastBuffer = nil
-      forceKey = true
       if !synthetic {
         promptsBefore = ConsentPrompt.windows()
         promptWatchUntil = now() + 8
       }
-      next.start(display: target.displays[0].id, width: width, height: height) { [weak self] failure in
-        if let failure { self?.queue.async { self?.failed(failure, stopped: false) } }
+      next.start(display: target.displays[0].id, width: width, height: height) { [weak self, weak next] failure in
+        guard let failure else { return }
+        self?.queue.async {
+          guard let self, let next, self.source === next else { return }
+          self.failed(failure, stopped: false)
+        }
       }
     } else if resized {
       source?.resize(width: width, height: height)

@@ -119,8 +119,10 @@ picture in the layout's arrangement, or null for the main display. A display
 that is gone falls back to the main one and `config.fellBack` says so.
 `scale` is `fit` (scaled on the host to fit `viewport`, never above the
 display's own pixels), `native`, or a fraction such as `0.5`. `mode` asks the
-host to switch that display to a desktop size while it is watched; macOS puts
-the display back when the helper exits. `config.input` is false when control
+host to switch that display to a desktop size while it is watched. The first viewer to
+request a mode owns it until it releases the display, then the next requester
+takes over. The helper restores the original mode when the last request ends
+or the helper exits. Falling back to another display skips the saved mode. `config.input` is false when control
 was asked for and Accessibility is off.
 
 The video header: `u8 flags` (1 key frame, 2 refinement), `u32 sequence`,

@@ -96,3 +96,52 @@ enum Displays {
     return CGDisplaySetDisplayMode(id, mode, nil) == .success
   }
 }
+
+/// Display modes are global. The first requester holds the mode until it leaves or releases it.
+enum DisplayModes {
+  private struct Lease {
+    let original: CGDisplayMode
+    var requests: [(viewer: UUID, mode: Configure.Mode)] = []
+  }
+
+  private static let queue = DispatchQueue(label: "meshtop.desktop.modes")
+  private static var leases: [CGDirectDisplayID: Lease] = [:]
+
+  @discardableResult
+  static func update(viewer: UUID, display: CGDirectDisplayID? = nil, mode: Configure.Mode? = nil) -> Bool {
+    queue.sync {
+      var changed = false
+      for id in Array(leases.keys) where id != display || mode == nil {
+        guard var lease = leases[id], let index = lease.requests.firstIndex(where: { $0.viewer == viewer }) else {
+          continue
+        }
+        lease.requests.remove(at: index)
+        if let next = lease.requests.first {
+          leases[id] = lease
+          if index == 0 { changed = Displays.setMode(id, width: next.mode.width, height: next.mode.height) }
+        } else {
+          leases[id] = nil
+          changed = CGDisplaySetDisplayMode(id, lease.original, nil) == .success
+        }
+      }
+      guard let display, let mode, let current = CGDisplayCopyDisplayMode(display) else { return changed }
+      var lease = leases[display] ?? Lease(original: current)
+      if let index = lease.requests.firstIndex(where: { $0.viewer == viewer }) {
+        lease.requests[index].mode = mode
+      } else {
+        lease.requests.append((viewer, mode))
+      }
+      leases[display] = lease
+      guard lease.requests.first?.viewer == viewer,
+        current.width != mode.width || current.height != mode.height else { return changed }
+      return Displays.setMode(display, width: mode.width, height: mode.height) || changed
+    }
+  }
+
+  static func restore() {
+    queue.sync {
+      for (id, lease) in leases { CGDisplaySetDisplayMode(id, lease.original, nil) }
+      leases.removeAll()
+    }
+  }
+}
