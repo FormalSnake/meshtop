@@ -97,6 +97,11 @@ if CommandLine.arguments.contains("--request-access") {
 }
 let synthetic = ProcessInfo.processInfo.environment["MESHTOP_DESKTOP_SOURCE"] == "synthetic"
 atexit { DisplayModes.restore() }
+// launchd stops the helper with SIGTERM (logout, unload), which skips atexit on its own.
+signal(SIGTERM, SIG_IGN)
+let terminated = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+terminated.setEventHandler { exit(0) }
+terminated.resume()
 let server = Server(synthetic: synthetic)
 let arguments = CommandLine.arguments
 // A socket of the caller's choosing is for measuring with the drawn desktop; the real screen is
