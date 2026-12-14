@@ -95,7 +95,7 @@ final class ScreenCapture: NSObject, FrameSource, SCStreamOutput, SCStreamDelega
   }
 
   func start(display: CGDirectDisplayID, width: Int, height: Int, completion: @escaping (CaptureFailure?) -> Void) {
-    start(display: display, width: width, height: height, attemptsLeft: 10, completion: completion)
+    start(display: display, width: width, height: height, attemptsLeft: 40, completion: completion)
   }
 
   private func start(
@@ -104,7 +104,8 @@ final class ScreenCapture: NSObject, FrameSource, SCStreamOutput, SCStreamDelega
     SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { content, error in
       guard let content else { return completion(error.map(CaptureFailure.init) ?? CaptureFailure("no shareable content")) }
       guard let target = content.displays.first(where: { $0.displayID == display }) else {
-        // A display that was asleep is listed a moment after it wakes.
+        // A display that was asleep is listed once it has woken, which took 7 s on a session in
+        // the background.
         guard attemptsLeft > 0 else { return completion(CaptureFailure("display \(display) is asleep or gone")) }
         return self.queue.asyncAfter(deadline: .now() + 0.3) {
           self.start(display: display, width: width, height: height, attemptsLeft: attemptsLeft - 1, completion: completion)
