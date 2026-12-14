@@ -251,6 +251,44 @@ public struct Configure: Codable, Equatable {
   /// A display mode to switch the host to while this session lasts.
   public var mode: Mode?
   public var viewOnly: Bool
+
+  public var scaleFactor: Double {
+    guard let factor = Double(scale), factor.isFinite else { return 1 }
+    return min(1, max(0.1, factor))
+  }
+}
+
+public struct ModeRequests {
+  private var lastChange = -Double.infinity
+  private var active: (display: UInt32, mode: Configure.Mode)?
+  public private(set) var deferred = false
+
+  public init() {}
+
+  /// Releases are immediate. A burst of changes settles on the most recent request.
+  public mutating func update(
+    _ request: Configure, display: UInt32, fellBack: Bool, now: Double,
+    apply: (Configure.Mode?) -> Bool
+  ) -> Bool {
+    deferred = false
+    guard !request.viewOnly, !fellBack, request.display != allDisplays, let mode = request.mode else {
+      guard active != nil else { return false }
+      active = nil
+      return apply(nil)
+    }
+    if active?.display == display && active?.mode == mode { return false }
+    if now - lastChange < 1 {
+      deferred = true
+      if let previous = active, previous.display != display {
+        active = nil
+        return apply(nil)
+      }
+      return false
+    }
+    lastChange = now
+    active = (display, mode)
+    return apply(mode)
+  }
 }
 
 public struct InputEvent: Codable {
@@ -268,4 +306,14 @@ public struct InputEvent: Codable {
   public var code: String?
   public var down: Bool?
   public var text: String?
+
+  public var boundedText: String? {
+    guard let text, text.utf8.count <= 64 * 1024 else { return nil }
+    return text
+  }
+
+  public static func wheelDelta(_ value: Double?) -> Int32 {
+    guard let value, value.isFinite else { return 0 }
+    return Int32(min(10_000, max(-10_000, -value)))
+  }
 }

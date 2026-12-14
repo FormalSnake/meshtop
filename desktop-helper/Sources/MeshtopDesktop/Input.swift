@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import DesktopStreamCore
 
 /// Posts pointer and keyboard events into this account's session.
 final class InputInjector {
@@ -48,7 +49,8 @@ final class InputInjector {
     // A DOM wheel delta is positive when the content moves up; Quartz counts the other way.
     guard
       let event = CGEvent(
-        scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2, wheel1: Int32(-deltaY), wheel2: Int32(-deltaX),
+        scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2, wheel1: InputEvent.wheelDelta(deltaY),
+        wheel2: InputEvent.wheelDelta(deltaX),
         wheel3: 0)
     else { return }
     event.flags = flags

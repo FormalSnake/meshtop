@@ -3,6 +3,52 @@ import XCTest
 @testable import DesktopStreamCore
 
 final class ProtocolTests: XCTestCase {
+  func testInputLimits() {
+    XCTAssertEqual(InputEvent.wheelDelta(1e10), -10_000)
+    XCTAssertEqual(InputEvent.wheelDelta(-1e10), 10_000)
+    XCTAssertEqual(InputEvent.wheelDelta(.nan), 0)
+    XCTAssertEqual(InputEvent.wheelDelta(.infinity), 0)
+    for type in ["t", "c"] {
+      var event = InputEvent(t: type, text: String(repeating: "é", count: 32_768))
+      XCTAssertEqual(event.boundedText, event.text)
+      event.text?.append("!")
+      XCTAssertNil(event.boundedText)
+    }
+  }
+
+  func testModeChangesCoalesceAndViewOnlyReleasesImmediately() {
+    var request = Configure(
+      display: "A", viewport: .init(width: 800, height: 600), scale: "nan",
+      mode: .init(width: 1280, height: 800), viewOnly: true)
+    XCTAssertEqual(request.scaleFactor, 1)
+    request.scale = "inf"
+    XCTAssertEqual(request.scaleFactor, 1)
+    var modes = ModeRequests()
+    var widths: [Int?] = []
+    func update(_ now: Double, fellBack: Bool = false) {
+      _ = modes.update(request, display: 1, fellBack: fellBack, now: now) {
+        widths.append($0?.width)
+        return true
+      }
+    }
+    update(0)
+    request.viewOnly = false
+    update(0, fellBack: true)
+    XCTAssertTrue(widths.isEmpty)
+    update(0)
+    request.mode?.width = 1440
+    update(0.2)
+    request.mode?.width = 1600
+    update(0.4)
+    XCTAssertTrue(modes.deferred)
+    XCTAssertEqual(widths, [1280])
+    update(1)
+    request.viewOnly = true
+    update(1.1)
+    update(3)
+    XCTAssertEqual(widths, [1280, 1600, nil])
+  }
+
   func testFramesSurviveArbitrarySplits() throws {
     let header = VideoHeader(flags: VideoHeader.keyFlag, sequence: 7, captureMicros: 1_234_567, inputSequence: 3)
     let video = header.encoded() + Data([0, 0, 0, 1, 0x65])

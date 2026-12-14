@@ -49,6 +49,7 @@ final class Session {
   private var target: Target?
   private var fellBack = false
   private let viewer = UUID()
+  private var modes = ModeRequests()
   private var base = (width: 0, height: 0)
   private var controller = RateController(pixels: 1)
   private var plan = RateController.Plan(bitrate: RateController.floor, fps: 30, scale: 1)
@@ -89,7 +90,6 @@ final class Session {
   private func now() -> Double { Double(hostMicros()) / 1_000_000 }
 
   func start() {
-    startReading()
     queue.async {
       if !self.synthetic, !CGPreflightScreenCaptureAccess() {
         // The first request lists this app under Screen Recording; turning it on is the user's.
@@ -109,6 +109,7 @@ final class Session {
       timer.resume()
       self.timer = timer
     }
+    startReading()
   }
 
   private func currentDisplays() -> [HostDisplay] { synthetic ? Displays.synthetic() : Displays.list() }
@@ -126,7 +127,7 @@ final class Session {
         if count < 0, errno == EINTR { continue }
         if count <= 0 { break }
         let chunk = Data(buffer[0..<count])
-        queue.async { self.receive(chunk) }
+        queue.sync { self.receive(chunk) }
       }
       queue.sync { self.close() }
       writer.sync {}
@@ -209,7 +210,9 @@ final class Session {
     let selected = displays.first { $0.info.id == request.display }
     fellBack = request.display != nil && !all && selected == nil
     let id = (selected ?? displays[0]).id
-    if !synthetic, DisplayModes.update(viewer: viewer, display: id, mode: all || fellBack ? nil : request.mode) {
+    if !synthetic, modes.update(request, display: id, fellBack: fellBack, now: now(), apply: { mode in
+      DisplayModes.update(viewer: viewer, display: id, mode: mode)
+    }) {
       let fresh = Displays.list()
       if !fresh.isEmpty {
         displays = fresh
@@ -228,7 +231,7 @@ final class Session {
     case "fit":
       factor = min(
         1, Double(max(1, request.viewport.width)) / pixelWidth, Double(max(1, request.viewport.height)) / pixelHeight)
-    default: factor = min(1, max(0.1, Double(request.scale) ?? 1))
+    default: factor = request.scaleFactor
     }
     // Hardware H.264 stops at 4096 by 2304.
     factor = min(factor, 4096 / pixelWidth, 2304 / pixelHeight)
@@ -444,6 +447,8 @@ final class Session {
         displays = fresh
         send(encodeJSON(.displays, DisplaysChanged(displays: fresh.map(\.info))))
         reconcile()
+      } else if modes.deferred {
+        reconcile()
       }
     }
   }
@@ -464,8 +469,8 @@ final class Session {
       injector.pointer(at: point, buttons: event.b ?? 0, now: now())
     case "w": injector.wheel(deltaX: event.dx ?? 0, deltaY: event.dy ?? 0)
     case "k": if let code = event.code { injector.key(code: code, down: event.down ?? false) }
-    case "t": if let text = event.text { injector.type(text) }
-    case "c": if let text = event.text { injector.setClipboard(text) }
+    case "t": if let text = event.boundedText { injector.type(text) }
+    case "c": if let text = event.boundedText { injector.setClipboard(text) }
     default: break
     }
   }

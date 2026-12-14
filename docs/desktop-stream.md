@@ -122,7 +122,8 @@ display's own pixels), `native`, or a fraction such as `0.5`. `mode` asks the
 host to switch that display to a desktop size while it is watched. The first viewer to
 request a mode owns it until it releases the display, then the next requester
 takes over. The helper restores the original mode when the last request ends
-or the helper exits. Falling back to another display skips the saved mode. `config.input` is false when control
+or the helper exits. View-only sessions and missing displays skip the saved mode.
+Mode requests coalesce to at most one change per second. `config.input` is false when control
 was asked for and Accessibility is off.
 
 The video header: `u8 flags` (1 key frame, 2 refinement), `u32 sequence`,
@@ -136,7 +137,7 @@ Input events are JSON with `t`: `p` pointer (`x`, `y` as fractions of the
 shown picture, `b` button mask: 1 primary, 2 secondary, 4 middle), `w` wheel
 (`dx`, `dy` in pixels, DOM direction), `k` key (`code` as a DOM
 `KeyboardEvent.code`, `down`), `t` text to type, `c` text to put on the
-clipboard. An optional `n` numbers the event for latency measurement.
+clipboard. Text and clipboard events above 64 KiB of UTF-8 are ignored. An optional `n` numbers the event for latency measurement.
 
 `unavailable.reason`: `screen_recording` (the switch is off; `displays` is
 sent so a VNC viewer can still crop to one), `not_on_screen` (the account's
