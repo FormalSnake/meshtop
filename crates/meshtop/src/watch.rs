@@ -92,6 +92,10 @@ struct Host {
     logins: Option<Vec<who::Login>>,
     listeners: Option<Vec<Listener>>,
     jobs: Option<Vec<jobs::Brief>>,
+    /// The agent's last word on whether it can stream its screen as video.
+    stream: Option<bool>,
+    /// How to run meshtop on the host, from the config.
+    command: String,
     registry: Option<HostStatus>,
     desktop: Vec<Endpoint>,
     /// The inputs `desktop` was worked out from.
@@ -124,7 +128,10 @@ pub fn run(args: WatchArgs, config_path: Option<PathBuf>) -> Result<i32> {
     let mut list: Vec<Host> = resolved
         .iter()
         .map(|h| {
-            Host::new(h.cfg.name.clone(), h.cfg.role.clone(), Some(h.cfg.destination().to_string()), h.local, true)
+            let mut host =
+                Host::new(h.cfg.name.clone(), h.cfg.role.clone(), Some(h.cfg.destination().to_string()), h.local, true);
+            host.command = h.cfg.command.clone();
+            host
         })
         .collect();
     for (name, def) in registry.iter().flat_map(|f| &f.hosts) {
@@ -174,6 +181,8 @@ impl Host {
             logins: None,
             listeners: None,
             jobs: None,
+            stream: None,
+            command: "meshtop".into(),
             registry: None,
             desktop: Vec::new(),
             desktop_for: None,
@@ -310,6 +319,8 @@ impl Host {
             "agents": agents,
             "jobs": self.jobs.as_ref().filter(|_| live),
             "desktop": self.desktop,
+            "stream": (live && self.stream == Some(true))
+                .then(|| json!({ "command": format!("{} desktop stream", self.command) })),
             "registry": reg.map(|r| json!({
                 "reach": r.reach,
                 "fresh": r.fresh,
@@ -508,6 +519,9 @@ impl Watcher {
                 }
                 if snap.jobs.is_some() {
                     h.jobs = snap.jobs.clone();
+                }
+                if snap.stream.is_some() {
+                    h.stream = snap.stream;
                 }
                 h.snap = Some(*snap);
             }

@@ -1,5 +1,6 @@
 mod app;
 mod deliver;
+mod desktop;
 mod live;
 mod manage;
 mod reap;
@@ -87,6 +88,10 @@ enum Cmd {
     /// stdout: a snapshot, then a line per change. For programs that run
     /// meshtop as a child; see docs/watch.md.
     Watch(watch::WatchArgs),
+    /// This machine's screen as low latency video, for a viewer on the other
+    /// end of stdin and stdout; see docs/desktop-stream.md.
+    #[command(subcommand)]
+    Desktop(desktop::DesktopCmd),
 }
 
 fn main() -> Result<()> {
@@ -104,6 +109,7 @@ fn main() -> Result<()> {
         Some(Cmd::Reap(a)) => reap::reap_cmd(a)?,
         Some(Cmd::Lease(c)) => reap::lease_cmd(c)?,
         Some(Cmd::Watch(a)) => watch::run(a, cli.config)?,
+        Some(Cmd::Desktop(c)) => desktop::run(c)?,
         other => {
             monitor(cli.config, other)?;
             0

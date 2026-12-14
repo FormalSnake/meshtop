@@ -1,0 +1,177 @@
+# meshtop desktop stream
+
+`meshtop desktop stream` sends the screen of the account that runs it as H.264
+video on stdout and takes input on stdin. It is the fast way to open a host's
+desktop: VNC sends the whole framebuffer as it is (a Mac's Screen Sharing
+server tops out near 20 updates a second at 3200 by 2400, at about 150 Mbit/s
+while a window moves), and this sends video scaled to the viewer, at a bitrate
+the link can carry.
+
+It runs over a pipe the caller already trusts, normally `ssh -T host meshtop
+desktop stream`. It opens no TCP port. `meshtop watch` reports hosts that can do
+it in their `stream` field. macOS only for now; elsewhere the command answers
+`unavailable` and the viewer stays on VNC.
+
+## Why the capture is a separate app
+
+macOS gives Screen Recording and Accessibility to an app, by its code
+signature, after a person turns a switch on in System Settings. A process
+started over ssh is filed under `sshd-keygen-wrapper`, so granting it would let
+every ssh login record the screen. The capture and the input injection
+therefore live in `Meshtop Desktop.app` (`desktop-helper/`), signed with one
+certificate and the identifier `dev.formalsnake.meshtop.desktop`, so the
+switches stay on across updates.
+
+`meshtop desktop stream` only connects the two:
+
+1. It writes a launchd job to `~/Library/Application Support/meshtop/desktop/`
+   (mode 0700) and bootstraps it into the account's `gui/<uid>` domain. The job
+   has a unix socket there, `stream.sock`, mode 0600. launchd starts the app in
+   the desktop session when something connects, which is what makes macOS file
+   the capture under the app.
+2. It joins its stdin and stdout to that socket.
+
+The helper checks that the peer is its own uid, serves any number of viewers,
+and exits three seconds after the last one leaves. Nothing captures the screen
+while nobody watches.
+
+The uid is the whole check, so turning the switches on gives the screen and
+its input to every program this account runs: any of them can open the socket.
+That is the reach an ssh login into the account is meant to have here, and no
+other account gets it. macOS shows its recording indicator in the menu bar
+while a viewer watches. The app is signed with the hardened runtime, so a
+program cannot load its own code into the app instead.
+
+`meshtop desktop setup` asks the app which switches are on, raises macOS's
+prompt for the ones that are off and prints the steps. The app is only listed
+in System Settings after "Open System Settings" is pressed on that prompt, and
+macOS prompts once per entry. An entry left by a copy of the app that has
+since moved keeps it out of the list for good, so setup first clears the entry
+of any switch that is off (`tccutil reset ScreenCapture|PostEvent`). Screen
+Recording is needed to watch. Posting input (listed under Accessibility; macOS
+27 calls the list Device Control and Data Access) is needed to control and is
+only asked for when a viewer is not view only. View only is enforced in the
+helper: it drops input from a viewer that asked for it, whatever that viewer
+sends.
+
+While a viewer watches, the helper wakes the displays and keeps them awake, as
+a VNC server does: a sleeping display is not drawn and cannot be captured.
+
+### The prompt macOS repeats
+
+An app that records a display without the system's window picker is asked
+about at the Mac itself: "bypass the system private window picker", the first
+time it records and again about every 30 days (the period is
+`kScreenCapturePrivacyHintPolicy` in
+`~/Library/Group Containers/group.com.apple.replayd/ScreenCaptureApprovals.plist`).
+Recording runs while the prompt is up. The helper recognises it as a window of
+the system's alert process that appears as capture starts and sends `notice`
+while it is there, so a viewer can say that the Mac is asking. If the answer
+is no, the stream ends with `recording_consent`.
+
+Apple's `com.apple.developer.persistent-content-capture` entitlement ends the
+prompt for remote desktop software (Jump Desktop Connect carries it). It is a
+restricted entitlement: Apple grants it on request, and macOS only starts an
+app that claims it when the app is signed with a Developer ID certificate and
+embeds the provisioning profile that grants it. With both in hand, add the key
+to `desktop-helper/entitlements.plist` and build with `MESHTOP_SIGN_IDENTITY`
+and `MESHTOP_PROVISION_PROFILE` set. A self-signed certificate cannot carry it.
+
+The app is found beside the `meshtop` binary, beside its `bin` directory, in
+`~/Applications` or in `/Applications`; `MESHTOP_DESKTOP_HELPER` overrides.
+`desktop-helper/build.sh [dir]` builds and signs it.
+
+## Wire format
+
+Both directions carry frames: `u32 length (big endian) | u8 type | payload`.
+The length counts the type byte. Unknown types are skipped. JSON payloads are
+UTF-8 objects; unknown keys are ignored.
+
+Host to viewer:
+
+| type | name | payload |
+|---|---|---|
+| 1 | hello | `{version, displays}`, first message of a working stream |
+| 2 | config | `{display, width, height, codec, input, fellBack}`, before the first video frame and again whenever one of them changes |
+| 3 | video | 17 byte header, then one H.264 access unit in Annex B |
+| 4 | stats | `{bitrate, fps, scale}`, what the rate control is aiming at |
+| 5 | unavailable | `{reason, detail?, displays?}`, then the stream ends |
+| 6 | displays | `{displays}`, when a display is added, removed or changes mode |
+| 7 | notice | `{notice?}`: something at the host the viewer should say; without `notice` the last one is over |
+
+Viewer to host:
+
+| type | name | payload |
+|---|---|---|
+| 16 | configure | `{display, viewport: {width, height}, scale, mode, viewOnly}` |
+| 17 | ack | `u32 sequence`, `u8 decodeQueue`, one per video frame |
+| 18 | input | one input event, below |
+| 19 | keyframe | empty: the viewer lost its decoder state |
+
+A display is `{id, name, main, x, y, width, height, pixelWidth, pixelHeight,
+modes}`. `id` is the display's UUID and survives a replug. `x`, `y`, `width`
+and `height` are points in the global desktop layout (an external display left
+of the main one has a negative `x`). `modes` are the desktop sizes it can
+switch to: `{width, height, pixelWidth, pixelHeight, current}`.
+
+`configure.display` is a display id, `"all"` for every display joined into one
+picture in the layout's arrangement, or null for the main display. A display
+that is gone falls back to the main one and `config.fellBack` says so.
+`scale` is `fit` (scaled on the host to fit `viewport`, never above the
+display's own pixels), `native`, or a fraction such as `0.5`. `mode` asks the
+host to switch that display to a desktop size while it is watched; macOS puts
+the display back when the helper exits. `config.input` is false when control
+was asked for and Accessibility is off.
+
+The video header: `u8 flags` (1 key frame, 2 refinement), `u32 sequence`,
+`u64` capture time in host microseconds, `u32` the `n` of the last input event
+applied before the capture. Key frames carry SPS and PPS. `config.codec` is
+the `avc1.PPCCLL` string for them. There are no periodic key frames: the
+transport is reliable, so one is sent at the start, after a resize and on a
+`keyframe` request.
+
+Input events are JSON with `t`: `p` pointer (`x`, `y` as fractions of the
+shown picture, `b` button mask: 1 primary, 2 secondary, 4 middle), `w` wheel
+(`dx`, `dy` in pixels, DOM direction), `k` key (`code` as a DOM
+`KeyboardEvent.code`, `down`), `t` text to type, `c` text to put on the
+clipboard. An optional `n` numbers the event for latency measurement.
+
+`unavailable.reason`: `screen_recording` (the switch is off; `displays` is
+sent so a VNC viewer can still crop to one), `not_on_screen` (the account's
+session is in the background), `no_desktop_session`, `helper_missing`,
+`helper_failed`, `unsupported_os`, `no_display`, `capture`, `capture_stopped`,
+`encoder`, `recording_consent` (someone at the Mac declined the repeated
+prompt). `detail` is the system's own words for `capture` and
+`capture_stopped`.
+
+`notice.notice`: `recording_consent`, while the repeated prompt is on the Mac's
+screen.
+
+## Rate control
+
+The stream runs over TCP hops (ssh, usually a WebSocket after that), so a lost
+packet shows up as delay and a frame sent too early waits in a socket buffer
+where it cannot be dropped. The host therefore only encodes a frame when the
+viewer can take it:
+
+- The viewer acknowledges every frame. A frame's send to ack time, minus the
+  lowest seen in the last ten seconds, is the queueing delay.
+- Bytes sent and not yet acknowledged are capped at what the current bitrate
+  carries in the base delay plus 120 ms. Over the cap, the newest captured
+  picture waits and replaces any older one: late frames are skipped, not
+  queued.
+- Bitrate starts at 1.5 Mbit/s. A large frame's transfer time measures the
+  link and lifts the start. While the queueing delay stays under 30 ms it
+  grows by a quarter per step, and by 5% once it has backed off. Over 100 ms
+  it drops to 75%, or to 90% of what was acknowledged in the last second when
+  that is lower.
+- When the bitrate is too low for the size, the frame rate steps down
+  (60, 30, 20, 15, 10), then the picture (1, 0.75, 0.5). A viewer whose decoder
+  queue grows gets a lower frame rate.
+- When the picture stops changing, the last frame is encoded again a few
+  times at ten frames a second. With nothing new to describe the encoder
+  spends them on detail, so text ends up sharp at any bitrate. It stops when a
+  repeat is no smaller than the one before.
+
+`DesktopStreamCore` holds the framing and the controller; `swift test` in
+`desktop-helper/` runs them against a simulated link.

@@ -1,6 +1,7 @@
 pub mod collect;
 pub mod config;
 pub mod deliver;
+pub mod desktop_stream;
 pub mod hosts;
 pub mod jobs;
 pub mod leases;

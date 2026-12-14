@@ -99,6 +99,7 @@ report the field. An empty array means known to be none.
 | `agents` | `[Agent]` or null | coding agent processes, by pid |
 | `jobs` | `[Job]` or null | running jobs and those that ended in the last 24h, newest first, at most 30 |
 | `desktop` | `[Endpoint]` | ways to open its screen from here; empty when none, or when offline |
+| `stream` | `{command}` or null | the host can send its screen as video: run `command` on it (over `ssh -T <via>`, or directly for the local host) and speak [desktop-stream.md](desktop-stream.md) on its stdio. Null when it cannot, or when offline |
 | `registry` | object or null | null for a host the registry does not list |
 
 `registry`: `reach` (`ready`, `auth_failed`, `mismatch`, `ssh_refused`,

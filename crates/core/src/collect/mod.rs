@@ -130,6 +130,7 @@ impl Collector {
             snap.logins = Some(crate::who::logins(&procs));
             snap.desktop = Some(desktop::read());
             snap.jobs = Some(crate::jobs::recent());
+            snap.stream = Some(crate::desktop_stream::helper().is_some());
         }
         snap
     }

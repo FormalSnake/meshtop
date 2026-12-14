@@ -1,0 +1,468 @@
+import CoreGraphics
+import CoreVideo
+import DesktopStreamCore
+import Foundation
+
+/// What a viewer looks at: one display, or all of them as one picture.
+private struct Target {
+  let id: String
+  /// In the host's global coordinate space, in points.
+  let bounds: CGRect
+  let pixelWidth: Double
+  let pixelHeight: Double
+  let displays: [HostDisplay]
+
+  init(_ display: HostDisplay) {
+    id = display.info.id
+    bounds = display.bounds
+    pixelWidth = Double(display.info.pixelWidth)
+    pixelHeight = Double(display.info.pixelHeight)
+    displays = [display]
+  }
+
+  init(all displays: [HostDisplay]) {
+    id = allDisplays
+    bounds = displays.dropFirst().reduce(displays[0].bounds) { $0.union($1.bounds) }
+    // As sharp as the sharpest display, so none of them is shown below its own pixels.
+    let density = displays.map { Double($0.info.pixelWidth) / Double(max(1, $0.info.width)) }.max() ?? 1
+    pixelWidth = Double(bounds.width) * density
+    pixelHeight = Double(bounds.height) * density
+    self.displays = displays
+  }
+
+  /// Changes when the capture has to be set up again.
+  var layout: String { displays.map { "\($0.id) \($0.bounds)" }.joined(separator: ",") }
+}
+
+/// One viewer: its own capture, encoder and rate controller, torn down when its socket closes.
+final class Session {
+  private let fd: Int32
+  private let synthetic: Bool
+  private let onClose: () -> Void
+  private let queue = DispatchQueue(label: "meshtop.desktop.session", qos: .userInteractive)
+  private let writer = DispatchQueue(label: "meshtop.desktop.session.write", qos: .userInteractive)
+  private var parser = FrameParser()
+  private var closed = false
+
+  private var request: Configure?
+  private var displays: [HostDisplay] = []
+  private var target: Target?
+  private var fellBack = false
+  private var originalModes: [CGDirectDisplayID: (width: Int, height: Int)] = [:]
+  private var base = (width: 0, height: 0)
+  private var controller = RateController(pixels: 1)
+  private var plan = RateController.Plan(bitrate: RateController.floor, fps: 30, scale: 1)
+  private var source: FrameSource?
+  private var sourceLayout: String?
+  private var encoder: Encoder?
+  private var codec: String?
+  private var announced: StreamConfig?
+  private var forceKey = true
+  private var pending: (buffer: CVPixelBuffer, micros: UInt64)?
+  private var lastBuffer: CVPixelBuffer?
+  private var lastCaptureAt = 0.0
+  private var lastEncodeAt = 0.0
+  private var encoding = 0
+  private var refinesLeft = 0
+  private var refining = false
+  private var lastRefineBytes = Int.max
+  private var sequence: UInt32 = 0
+  private var inputAllowed = false
+  private var inputs: [(sequence: UInt32, micros: UInt64)] = []
+  private let injector = InputInjector()
+  private var timer: DispatchSourceTimer?
+  private var lastDisplayPoll = 0.0
+  private var promptsBefore = Set<CGWindowID>()
+  private var promptWatchUntil = 0.0
+  private var lastPromptPoll = 0.0
+  private var prompt: CGWindowID?
+  private var lastStats: Stats?
+  private var wake: DisplayWake?
+  private var lastStatsAt = 0.0
+
+  init(fd: Int32, synthetic: Bool, onClose: @escaping () -> Void) {
+    self.fd = fd
+    self.synthetic = synthetic
+    self.onClose = onClose
+  }
+
+  private func now() -> Double { Double(hostMicros()) / 1_000_000 }
+
+  func start() {
+    startReading()
+    queue.async {
+      if !self.synthetic, !CGPreflightScreenCaptureAccess() {
+        // The first request lists this app under Screen Recording; turning it on is the user's.
+        CGRequestScreenCaptureAccess()
+        return self.refuse("screen_recording", displays: Displays.list().map(\.info))
+      }
+      // A session switched to the background by fast user switching is not drawn at all.
+      let onConsole = (CGSessionCopyCurrentDictionary() as? [String: Any])?[kCGSessionOnConsoleKey as String] as? Bool
+      guard self.synthetic || onConsole == true else { return self.refuse("not_on_screen") }
+      if !self.synthetic { self.wake = DisplayWake() }
+      self.displays = self.currentDisplays()
+      guard !self.displays.isEmpty else { return self.refuse("no_display") }
+      self.send(encodeJSON(.hello, Hello(version: protocolVersion, displays: self.displays.map(\.info))))
+      let timer = DispatchSource.makeTimerSource(queue: self.queue)
+      timer.schedule(deadline: .now(), repeating: .milliseconds(20), leeway: .milliseconds(2))
+      timer.setEventHandler { self.tick() }
+      timer.resume()
+      self.timer = timer
+    }
+  }
+
+  private func currentDisplays() -> [HostDisplay] { synthetic ? Displays.synthetic() : Displays.list() }
+
+  private func refuse(_ reason: String, detail: String? = nil, displays: [DisplayInfo]? = nil) {
+    send(encodeJSON(.unavailable, Unavailable(reason: reason, detail: detail, displays: displays)))
+    writer.async { shutdown(self.fd, SHUT_RDWR) }
+  }
+
+  private func startReading() {
+    Thread.detachNewThread { [self] in
+      var buffer = [UInt8](repeating: 0, count: 65_536)
+      while true {
+        let count = read(fd, &buffer, buffer.count)
+        if count < 0, errno == EINTR { continue }
+        if count <= 0 { break }
+        let chunk = Data(buffer[0..<count])
+        queue.async { self.receive(chunk) }
+      }
+      queue.sync { self.close() }
+      writer.sync {}
+      Darwin.close(fd)
+      onClose()
+    }
+  }
+
+  private func close() {
+    guard !closed else { return }
+    closed = true
+    timer?.cancel()
+    source?.stop()
+    source = nil
+    encoder = nil
+    pending = nil
+    lastBuffer = nil
+    wake = nil
+    injector.releaseAll()
+    shutdown(fd, SHUT_RDWR)
+  }
+
+  private func send(_ data: Data) {
+    writer.async { [fd] in
+      data.withUnsafeBytes { raw in
+        var offset = 0
+        while offset < raw.count {
+          let written = write(fd, raw.baseAddress! + offset, raw.count - offset)
+          if written < 0, errno == EINTR { continue }
+          if written <= 0 { return }
+          offset += written
+        }
+      }
+    }
+  }
+
+  private func receive(_ chunk: Data) {
+    guard !closed else { return }
+    guard let frames = try? parser.push(chunk) else { return close() }
+    for frame in frames {
+      switch MessageType(rawValue: frame.type) {
+      case .configure:
+        if let next = try? JSONDecoder().decode(Configure.self, from: frame.payload) { apply(next) }
+      case .ack:
+        if let ack = Ack(frame.payload) {
+          controller.acknowledged(sequence: ack.sequence, decodeQueue: Int(ack.decodeQueue), now: now())
+          tryEncode()
+        }
+      case .input:
+        if let event = try? JSONDecoder().decode(InputEvent.self, from: frame.payload) { handle(event) }
+      case .keyframe:
+        forceKey = true
+        if pending == nil, let lastBuffer { pending = (lastBuffer, hostMicros()) }
+        tryEncode()
+      default:
+        break
+      }
+    }
+  }
+
+  private func apply(_ next: Configure) {
+    request = next
+    if next.viewOnly {
+      injector.releaseAll()
+    } else if !inputAllowed {
+      // Asked for only once the viewer wants control: watching needs no Accessibility grant.
+      inputAllowed = synthetic || CGPreflightPostEventAccess() || CGRequestPostEventAccess()
+    }
+    reconcile()
+  }
+
+  private static let refineFps = 10
+  private static func even(_ value: Double) -> Int { max(2, Int(value / 2) * 2) }
+
+  /// Brings the display, its mode, the capture and the encoder in line with what was asked.
+  private func reconcile() {
+    guard let request, !displays.isEmpty else { return }
+    let find = { self.displays.first { $0.info.id == request.display } }
+    let next: Target
+    if request.display == allDisplays, displays.count > 1 {
+      fellBack = false
+      next = Target(all: displays)
+    } else {
+      var single = find() ?? displays[0]
+      fellBack = request.display != nil && request.display != allDisplays && find() == nil
+      if !synthetic {
+        let wanted = request.mode.map { (width: $0.width, height: $0.height) } ?? originalModes[single.id]
+        if let wanted, wanted != (single.info.width, single.info.height) {
+          if originalModes[single.id] == nil { originalModes[single.id] = (single.info.width, single.info.height) }
+          if Displays.setMode(single.id, width: wanted.width, height: wanted.height) {
+            displays = Displays.list()
+            send(encodeJSON(.displays, DisplaysChanged(displays: displays.map(\.info))))
+            single = displays.first { $0.id == single.id } ?? single
+          }
+        }
+      }
+      next = Target(single)
+    }
+    target = next
+    let pixelWidth = next.pixelWidth
+    let pixelHeight = next.pixelHeight
+    var factor: Double
+    switch request.scale {
+    case "native": factor = 1
+    case "fit":
+      factor = min(
+        1, Double(max(1, request.viewport.width)) / pixelWidth, Double(max(1, request.viewport.height)) / pixelHeight)
+    default: factor = min(1, max(0.1, Double(request.scale) ?? 1))
+    }
+    // Hardware H.264 stops at 4096 by 2304.
+    factor = min(factor, 4096 / pixelWidth, 2304 / pixelHeight)
+    let size = (width: Session.even(pixelWidth * factor), height: Session.even(pixelHeight * factor))
+    if size != base {
+      let known = base.width == 0 ? nil : controller.bitrate
+      base = size
+      controller = RateController(pixels: size.width * size.height, startingAt: known)
+      plan = controller.plan(now: now())
+    }
+    applyGeometry()
+    announce()
+  }
+
+  private func applyGeometry() {
+    guard let target else { return }
+    let width = Session.even(Double(base.width) * plan.scale)
+    let height = Session.even(Double(base.height) * plan.scale)
+    let resized = encoder?.width != width || encoder?.height != height
+    if resized {
+      guard let next = Encoder(width: width, height: height, fps: plan.fps, bitrate: plan.bitrate) else {
+        return refuse("encoder")
+      }
+      encoder = next
+      codec = nil
+      refining = false
+      forceKey = true
+      pending = nil
+      lastBuffer = nil
+    }
+    if source == nil || sourceLayout != target.layout {
+      source?.stop()
+      let synthetic = synthetic
+      let one: () -> FrameSource = { synthetic ? SyntheticSource() : ScreenCapture() }
+      let bounds = target.bounds
+      let next: FrameSource =
+        target.displays.count == 1
+        ? one()
+        : CompositeSource(
+          parts: target.displays.map {
+            CompositeSource.Part(
+              display: $0.id,
+              frame: CGRect(
+                x: ($0.bounds.minX - bounds.minX) / bounds.width, y: ($0.bounds.minY - bounds.minY) / bounds.height,
+                width: $0.bounds.width / bounds.width, height: $0.bounds.height / bounds.height))
+          }, make: one)
+      next.onFrame = { [weak self] buffer, micros in self?.queue.async { self?.captured(buffer, micros) } }
+      next.onStop = { [weak self] failure in self?.queue.async { self?.failed(failure, stopped: true) } }
+      source = next
+      sourceLayout = target.layout
+      // A picture of the layout before this one must not be sharpened into the new stream.
+      pending = nil
+      lastBuffer = nil
+      forceKey = true
+      if !synthetic {
+        promptsBefore = ConsentPrompt.windows()
+        promptWatchUntil = now() + 8
+      }
+      next.start(display: target.displays[0].id, width: width, height: height) { [weak self] failure in
+        if let failure { self?.queue.async { self?.failed(failure, stopped: false) } }
+      }
+    } else if resized {
+      source?.resize(width: width, height: height)
+    }
+  }
+
+  private func failed(_ failure: CaptureFailure, stopped: Bool) {
+    // The switch was on when this session began, so a refusal now is the answer to macOS asking
+    // again at the Mac.
+    if failure.declined { return refuse("recording_consent") }
+    refuse(stopped ? "capture_stopped" : "capture", detail: failure.detail)
+  }
+
+  /// Tells the viewer while macOS's prompt about recording is on the Mac's screen.
+  private func watchPrompt(now: Double) {
+    guard prompt != nil || now < promptWatchUntil, now - lastPromptPoll >= 0.5 else { return }
+    lastPromptPoll = now
+    let open = ConsentPrompt.windows()
+    if let shown = prompt {
+      guard !open.contains(shown) else { return }
+      prompt = nil
+      send(encodeJSON(.notice, Notice(notice: nil)))
+    } else if let fresh = open.subtracting(promptsBefore).first {
+      prompt = fresh
+      send(encodeJSON(.notice, Notice(notice: "recording_consent")))
+    }
+  }
+
+  /// The stream's description, sent again whenever any of it changes.
+  private func announce() {
+    guard let target, let encoder, let codec, let request else { return }
+    let next = StreamConfig(
+      display: target.id, width: encoder.width, height: encoder.height, codec: codec,
+      input: request.viewOnly || inputAllowed, fellBack: fellBack)
+    if next == announced { return }
+    announced = next
+    send(encodeJSON(.config, next))
+  }
+
+  private func captured(_ buffer: CVPixelBuffer, _ micros: UInt64) {
+    guard !closed, let encoder, CVPixelBufferGetWidth(buffer) == encoder.width,
+      CVPixelBufferGetHeight(buffer) == encoder.height
+    else { return }
+    // Only the newest picture waits: one that arrives while the link is busy replaces it.
+    pending = (buffer, micros)
+    lastCaptureAt = now()
+    refinesLeft = 10
+    tryEncode()
+  }
+
+  private func tryEncode() {
+    guard let pending, encoder != nil, encoding < 2 else { return }
+    let now = now()
+    guard controller.canSend(now: now), now - lastEncodeAt >= 1 / Double(plan.fps) - 0.004 else { return }
+    self.pending = nil
+    lastBuffer = pending.buffer
+    if refining {
+      refining = false
+      self.encoder?.update(bitrate: plan.bitrate, fps: plan.fps)
+    }
+    submit(pending.buffer, micros: pending.micros, refine: false, now: now)
+  }
+
+  private func submit(_ buffer: CVPixelBuffer, micros: UInt64, refine: Bool, now: Double) {
+    guard let encoder else { return }
+    let number = sequence
+    sequence &+= 1
+    let key = forceKey
+    forceKey = false
+    let inputSequence = inputs.last { $0.micros <= micros }?.sequence ?? 0
+    lastEncodeAt = now
+    encoding += 1
+    encoder.encode(buffer, micros: micros, key: key) { [weak self, weak encoder] frame in
+      self?.queue.async {
+        guard let self else { return }
+        self.encoding -= 1
+        guard !self.closed, let encoder, encoder === self.encoder else { return }
+        guard let frame else {
+          if key { self.forceKey = true }
+          return
+        }
+        if frame.key, let codec = frame.codec {
+          self.codec = codec
+          self.announce()
+        }
+        guard self.codec != nil else {
+          self.forceKey = true
+          return
+        }
+        let flags = (frame.key ? VideoHeader.keyFlag : 0) | (refine ? VideoHeader.refineFlag : 0)
+        let header = VideoHeader(flags: flags, sequence: number, captureMicros: micros, inputSequence: inputSequence)
+        let payload = header.encoded() + frame.data
+        self.controller.frameSent(sequence: number, bytes: payload.count, now: self.now())
+        self.send(encodeFrame(.video, payload))
+        if refine {
+          // Repeats that stop shrinking have nothing left to sharpen.
+          if Double(frame.data.count) > Double(self.lastRefineBytes) * 0.93 { self.refinesLeft = 0 }
+          self.lastRefineBytes = frame.data.count
+        } else {
+          self.lastRefineBytes = Int.max
+        }
+        self.tryEncode()
+      }
+    }
+  }
+
+  private func tick() {
+    guard !closed, request != nil else { return }
+    let now = now()
+    controller.tick(now: now)
+    let next = controller.plan(now: now)
+    if next != plan {
+      let rescaled = next.scale != plan.scale
+      plan = next
+      encoder?.update(bitrate: next.bitrate, fps: refining ? Session.refineFps : next.fps)
+      if rescaled { applyGeometry() }
+    }
+    let stats = Stats(bitrate: plan.bitrate, fps: plan.fps, scale: plan.scale)
+    if stats != lastStats, now - lastStatsAt >= 0.5 {
+      lastStats = stats
+      lastStatsAt = now
+      send(encodeJSON(.stats, stats))
+    }
+    tryEncode()
+    // A picture that stopped moving is encoded again a few times: with nothing new to describe,
+    // the encoder spends those frames on detail, so text ends up sharp at any bitrate.
+    if pending == nil, let lastBuffer, refinesLeft > 0, encoding == 0, now - lastCaptureAt > 0.15,
+      now - lastEncodeAt >= 0.1, controller.canSend(now: now)
+    {
+      refinesLeft -= 1
+      if !refining {
+        // Fewer, larger frames: the whole rate goes into detail instead of into motion.
+        refining = true
+        encoder?.update(bitrate: plan.bitrate, fps: Session.refineFps)
+      }
+      submit(lastBuffer, micros: hostMicros(), refine: true, now: now)
+    }
+    watchPrompt(now: now)
+    if now - lastDisplayPoll >= 1 {
+      lastDisplayPoll = now
+      let fresh = currentDisplays()
+      if !fresh.isEmpty, fresh.map(\.info) != displays.map(\.info) {
+        displays = fresh
+        send(encodeJSON(.displays, DisplaysChanged(displays: fresh.map(\.info))))
+        reconcile()
+      }
+    }
+  }
+
+  private func handle(_ event: InputEvent) {
+    if let number = event.n {
+      inputs.append((number, hostMicros()))
+      if inputs.count > 64 { inputs.removeFirst() }
+    }
+    // Enforced here, on the host: a viewer that is view only cannot inject whatever it sends.
+    guard let request, !request.viewOnly, inputAllowed, !synthetic, let target else { return }
+    switch event.t {
+    case "p":
+      let bounds = target.bounds
+      let point = CGPoint(
+        x: bounds.minX + min(1, max(0, event.x ?? 0)) * (bounds.width - 1),
+        y: bounds.minY + min(1, max(0, event.y ?? 0)) * (bounds.height - 1))
+      injector.pointer(at: point, buttons: event.b ?? 0, now: now())
+    case "w": injector.wheel(deltaX: event.dx ?? 0, deltaY: event.dy ?? 0)
+    case "k": if let code = event.code { injector.key(code: code, down: event.down ?? false) }
+    case "t": if let text = event.text { injector.type(text) }
+    case "c": if let text = event.text { injector.setClipboard(text) }
+    default: break
+    }
+  }
+}

@@ -48,6 +48,9 @@ pub struct Snapshot {
     pub desktop: Option<Vec<Listener>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jobs: Option<Vec<crate::jobs::Brief>>,
+    /// `meshtop desktop stream` can serve this machine's screen as video.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<bool>,
 }
 
 /// A remote desktop server listening on this machine.
