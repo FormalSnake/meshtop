@@ -98,6 +98,7 @@ Host to viewer:
 | 5 | unavailable | `{reason, detail?, displays?}`, then the stream ends |
 | 6 | displays | `{displays}`, when a display is added, removed or changes mode |
 | 7 | notice | `{notice?}`: something at the host the viewer should say; without `notice` the last one is over |
+| 8 | clipboard | UTF-8 text up to 64 KiB, only for Command-C with `copySelection` |
 
 Viewer to host:
 
@@ -137,7 +138,11 @@ Input events are JSON with `t`: `p` pointer (`x`, `y` as fractions of the
 shown picture, `b` button mask: 1 primary, 2 secondary, 4 middle), `w` wheel
 (`dx`, `dy` in pixels, DOM direction), `k` key (`code` as a DOM
 `KeyboardEvent.code`, `down`), `t` text to type, `c` text to put on the
-clipboard. Text and clipboard events above 64 KiB of UTF-8 are ignored. An optional `n` numbers the event for latency measurement.
+clipboard. For Command-C, set `copySelection: true` on the KeyC down event to
+receive the newly copied text if the pasteboard changes within one second.
+Older helpers ignore that field and still copy on the Mac. View-only sessions
+cannot request it. Text and clipboard events above 64 KiB of UTF-8 are ignored.
+An optional `n` numbers the event for latency measurement.
 
 `unavailable.reason`: `screen_recording` (the switch is off; `displays` is
 sent so a VNC viewer can still crop to one), `not_on_screen` (the account's

@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import CoreVideo
 import DesktopStreamCore
@@ -69,6 +70,7 @@ final class Session {
   private var lastRefineBytes = Int.max
   private var sequence: UInt32 = 0
   private var inputAllowed = false
+  private var pendingCopy: (change: Int, deadline: Double)?
   private var inputs: [(sequence: UInt32, micros: UInt64)] = []
   private let injector = InputInjector()
   private var timer: DispatchSourceTimer?
@@ -192,6 +194,7 @@ final class Session {
   private func apply(_ next: Configure) {
     request = next
     if next.viewOnly {
+      pendingCopy = nil
       injector.releaseAll()
     } else if !inputAllowed {
       // Asked for only once the viewer wants control: watching needs no Accessibility grant.
@@ -411,6 +414,17 @@ final class Session {
   private func tick() {
     guard !closed, request != nil else { return }
     let now = now()
+    // The frontmost app answers Command-C asynchronously. Never export the previous clipboard.
+    if let copy = pendingCopy {
+      if now >= copy.deadline {
+        pendingCopy = nil
+      } else if NSPasteboard.general.changeCount != copy.change,
+        let text = NSPasteboard.general.string(forType: .string)
+      {
+        pendingCopy = nil
+        if text.utf8.count <= 64 * 1024 { send(encodeFrame(.clipboard, Data(text.utf8))) }
+      }
+    }
     controller.tick(now: now)
     let next = controller.plan(now: now)
     if next != plan {
@@ -468,9 +482,16 @@ final class Session {
         y: bounds.minY + min(1, max(0, event.y ?? 0)) * (bounds.height - 1))
       injector.pointer(at: point, buttons: event.b ?? 0, now: now())
     case "w": injector.wheel(deltaX: event.dx ?? 0, deltaY: event.dy ?? 0)
-    case "k": if let code = event.code { injector.key(code: code, down: event.down ?? false) }
+    case "k":
+      guard let code = event.code else { return }
+      if event.copySelection == true, code == "KeyC", event.down == true, injector.commandDown {
+        pendingCopy = (NSPasteboard.general.changeCount, now() + 1)
+      }
+      injector.key(code: code, down: event.down ?? false)
     case "t": if let text = event.boundedText { injector.type(text) }
-    case "c": if let text = event.boundedText { injector.setClipboard(text) }
+    case "c":
+      pendingCopy = nil
+      if let text = event.boundedText { injector.setClipboard(text) }
     default: break
     }
   }

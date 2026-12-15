@@ -10,6 +10,7 @@ public enum MessageType: UInt8 {
   case unavailable = 5
   case displays = 6
   case notice = 7
+  case clipboard = 8
   case configure = 16
   case ack = 17
   case input = 18
@@ -305,6 +306,8 @@ public struct InputEvent: Codable {
   /// A DOM `KeyboardEvent.code`.
   public var code: String?
   public var down: Bool?
+  /// Return the text newly copied by this Command-C keystroke.
+  public var copySelection: Bool?
   public var text: String?
 
   public var boundedText: String? {

@@ -57,6 +57,8 @@ final class InputInjector {
     event.post(tap: .cghidEventTap)
   }
 
+  var commandDown: Bool { flags.contains(.maskCommand) }
+
   func key(code: String, down: Bool) {
     guard let key = keyCodes[code] else { return }
     if let modifier = modifierFlags[code] {
