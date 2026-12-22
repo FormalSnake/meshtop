@@ -151,6 +151,31 @@ $ meshtop hosts pick builder
 g815
 ```
 
+A dual-boot host is one entry with a mode per OS, each with the ssh alias
+that reaches it there:
+
+```toml
+[hosts.mbp14]
+hostname = "mbp14"
+
+[[hosts.mbp14.modes]]
+os = "macos"
+ssh = "mbp14"
+roles = ["dev-client"]
+
+[[hosts.mbp14.modes]]
+os = "linux"
+ssh = "mbp14-linux"
+hostname = "mbp14-linux"   # what this OS answers `uname -n` with
+roles = ["dev-client"]
+```
+
+Every mode is probed and the one that answers is the OS the host is in:
+`mbp14    ready linux via mbp14-linux`. Its roles are that mode's roles, and
+the TUI, the web UI, `watch` and `job --host` all dial that alias, so the
+host stays one row with live readings whichever OS it booted. In an OS with
+no meshtop (Windows) the row reads `running windows` and carries no figures.
+
 `hosts wait HOST --os linux --timeout 600` blocks until the host is up in that
 OS and exits 0 ready, 1 blocked (rejected key, wrong machine), 75 at the
 deadline, 130 cancelled. Nothing here powers a host on or reboots it.
@@ -461,6 +486,8 @@ ssh = "kyan@100.75.60.102"  # optional, when the destination differs
 command = "meshtop"         # optional, meshtop on the remote side
 role = "dev"                # optional, shown next to the name
 hostname = "MacBook-Pro-2"  # optional, the machine's own hostname
+# A host the registry lists with several modes is dialed at the alias of the
+# OS it is booted in, not at `name` or `ssh`.
 
 [[activity]]                 # replaces the built-in rules when present
 label = "nix build"

@@ -8,7 +8,8 @@ mod serve;
 mod ui;
 mod watch;
 
-use meshtop_core::{collect, config, model, source, topo, usage};
+use meshtop_core::registry::Registry;
+use meshtop_core::{collect, config, hosts, model, source, topo, usage};
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -132,11 +133,13 @@ fn monitor(config: Option<std::path::PathBuf>, cmd: Option<Cmd>) -> Result<()> {
             let local = sysinfo::System::host_name().unwrap_or_default();
             println!("{}", config::path().display());
             for h in resolve_hosts(&config, &local) {
-                let how = if h.local {
-                    "local".to_string()
-                } else {
-                    format!("ssh {} {}", h.cfg.destination(), h.cfg.command)
+                let aliases = match &h.def {
+                    Some(d) if d.modes.len() > 1 => {
+                        d.modes.iter().map(|m| format!("{} in {}", m.ssh, m.os)).collect::<Vec<_>>().join(", ")
+                    }
+                    _ => h.cfg.destination().to_string(),
                 };
+                let how = if h.local { "local".to_string() } else { format!("ssh {aliases} {}", h.cfg.command) };
                 println!("{:<16} {how}", h.cfg.name);
             }
             Ok(())
@@ -161,14 +164,42 @@ fn agent(config: config::Config, interval: f64) -> Result<()> {
     }
 }
 
-/// The configured hosts, or just this machine when none are configured.
+/// The configured hosts, or just this machine when none are configured,
+/// each with its registry entry when it has one.
 fn resolve_hosts(config: &config::Config, local: &str) -> Vec<HostState> {
     if config.hosts.is_empty() {
         let name = local.split('.').next().unwrap_or(local).to_string();
         let host = config::Host { name, ssh: None, command: "meshtop".into(), role: None, hostname: None };
-        return vec![HostState::new(host, true)];
+        return vec![HostState::new(host, None, true)];
     }
-    config.hosts.iter().map(|h| HostState::new(h.clone(), h.is_local(local))).collect()
+    let registry = Registry::open(None).and_then(|r| hosts::load(&r)).ok();
+    config
+        .hosts
+        .iter()
+        .map(|h| {
+            let def = registry.as_ref().and_then(|f| f.hosts.get(&h.name)).cloned();
+            // The registry knows the hostname of every OS the host boots.
+            let local = h.is_local(local) || def.as_ref().is_some_and(|d| hosts::is_local(&h.name, d));
+            HostState::new(h.clone(), def, local)
+        })
+        .collect()
+}
+
+/// One sampler per host: in process for this machine, over ssh for the rest.
+fn spawn_sources(
+    hosts: &[HostState],
+    config: &config::Config,
+    interval: Duration,
+    tx: &mpsc::Sender<source::Update>,
+    children: &source::Children,
+) {
+    for (i, h) in hosts.iter().enumerate() {
+        if h.local {
+            source::spawn_local(i, config.activity.clone(), interval, tx.clone());
+        } else {
+            source::spawn_remote(i, h.cfg.clone(), h.def.clone(), interval, tx.clone(), children.clone());
+        }
+    }
 }
 
 fn tui(config: config::Config) -> Result<()> {
@@ -178,13 +209,7 @@ fn tui(config: config::Config) -> Result<()> {
 
     let (tx, rx) = mpsc::channel();
     let children = source::Children::default();
-    for (i, h) in hosts.iter().enumerate() {
-        if h.local {
-            source::spawn_local(i, config.activity.clone(), interval, tx.clone());
-        } else {
-            source::spawn_remote(i, h.cfg.clone(), interval, tx.clone(), children.clone());
-        }
-    }
+    spawn_sources(&hosts, &config, interval, &tx, &children);
     let accounts = usage::accounts(&config.usage);
     usage::spawn(accounts.clone(), tx.clone());
     drop(tx);

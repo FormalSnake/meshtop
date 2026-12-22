@@ -7,13 +7,19 @@ use std::time::Duration;
 
 use crate::collect::Collector;
 use crate::config::{Host, Rule};
+use crate::hosts::{self, AgentAt, HostDef};
 use crate::model::Snapshot;
 
 const RETRY: Duration = Duration::from_secs(3);
+/// How old the answer to "which OS is it in" may be before a dial.
+const BOOT_MAX_AGE: Duration = Duration::from_secs(10);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 
 pub enum Update {
     Snapshot(usize, Box<Snapshot>),
     Down(usize, String),
+    /// Host `n` is up in the named OS, which has no meshtop to sample it.
+    NoAgent(usize, String),
     /// A plan usage reading for account `n`; `None` while signed out.
     Usage(usize, Option<Result<Box<crate::usage::Usage>, String>>),
 }
@@ -44,7 +50,17 @@ pub fn spawn_local(index: usize, rules: Vec<Rule>, interval: Duration, tx: Sende
     });
 }
 
-pub fn spawn_remote(index: usize, host: Host, interval: Duration, tx: Sender<Update>, children: Children) {
+/// Samples `host` over ssh. With its registry entry, each dial goes to the
+/// alias of the OS the host is booted in, so a dual-boot host stays sampled
+/// across a reboot into its other OS.
+pub fn spawn_remote(
+    index: usize,
+    host: Host,
+    def: Option<HostDef>,
+    interval: Duration,
+    tx: Sender<Update>,
+    children: Children,
+) {
     let slot = {
         let mut list = children.0.lock().unwrap();
         list.push(None);
@@ -52,11 +68,22 @@ pub fn spawn_remote(index: usize, host: Host, interval: Duration, tx: Sender<Upd
     };
     thread::spawn(move || {
         loop {
-            let reason = match run_remote(index, &host, interval, &tx, &children, slot) {
-                Ok(reason) => reason,
-                Err(e) => e.to_string(),
+            let at = match &def {
+                Some(def) => hosts::agent_at(&host.name, def, BOOT_MAX_AGE, PROBE_TIMEOUT),
+                None => AgentAt::Ssh(host.destination().to_string()),
             };
-            if tx.send(Update::Down(index, reason)).is_err() {
+            let update = match at {
+                AgentAt::Ssh(dest) => Update::Down(
+                    index,
+                    match run_remote(index, &host, &dest, interval, &tx, &children, slot) {
+                        Ok(reason) => reason,
+                        Err(e) => e.to_string(),
+                    },
+                ),
+                AgentAt::NoAgent(os) => Update::NoAgent(index, os),
+                AgentAt::Down(reason) => Update::Down(index, reason),
+            };
+            if tx.send(update).is_err() {
                 return;
             }
             thread::sleep(RETRY);
@@ -67,6 +94,7 @@ pub fn spawn_remote(index: usize, host: Host, interval: Duration, tx: Sender<Upd
 fn run_remote(
     index: usize,
     host: &Host,
+    dest: &str,
     interval: Duration,
     tx: &Sender<Update>,
     children: &Children,
@@ -85,7 +113,7 @@ fn run_remote(
             "ServerAliveCountMax=2",
             "-o",
             "LogLevel=ERROR",
-            host.destination(),
+            dest,
         ])
         .arg(format!("{} agent --interval {}", host.command, interval.as_secs_f64()))
         .stdin(Stdio::null())

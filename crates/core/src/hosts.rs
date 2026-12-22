@@ -267,7 +267,51 @@ pub fn local_os() -> &'static str {
 
 pub fn is_local(name: &str, def: &HostDef) -> bool {
     let local = short(&sysinfo::System::host_name().unwrap_or_default());
-    short(name) == local || def.hostname.as_deref().is_some_and(|h| short(h) == local)
+    let named = |h: Option<&str>| h.is_some_and(|h| short(h) == local);
+    short(name) == local || named(def.hostname.as_deref()) || def.modes.iter().any(|m| named(m.hostname.as_deref()))
+}
+
+/// Where `meshtop` can be run on a host right now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgentAt {
+    /// The ssh destination of the OS it is booted in.
+    Ssh(String),
+    /// Booted in an OS that has no meshtop, named here.
+    NoAgent(String),
+    /// No mode answered; the probe's detail.
+    Down(String),
+}
+
+/// meshtop runs on macOS and Linux only.
+fn runs_meshtop(os: &str) -> bool {
+    os != "windows"
+}
+
+/// The destination for the OS a host is booted in. A host with one mode is
+/// not probed: its alias is the only candidate either way.
+pub fn agent_at(name: &str, def: &HostDef, max_age: Duration, timeout: Duration) -> AgentAt {
+    let first = || def.modes.iter().find(|m| runs_meshtop(&m.os)).map_or_else(|| name.to_string(), |m| m.ssh.clone());
+    if def.modes.len() < 2 {
+        return AgentAt::Ssh(first());
+    }
+    match observe(name, def, max_age, timeout) {
+        Ok(c) => agent_at_seen(c.latest.as_ref()).unwrap_or_else(|| AgentAt::Ssh(first())),
+        Err(_) => AgentAt::Ssh(first()),
+    }
+}
+
+fn agent_at_seen(obs: Option<&Observation>) -> Option<AgentAt> {
+    let o = obs?;
+    Some(match (&o.os, &o.via) {
+        (Some(os), Some(via)) if o.reach == Reach::Ready => {
+            if runs_meshtop(os) {
+                AgentAt::Ssh(via.clone())
+            } else {
+                AgentAt::NoAgent(os.clone())
+            }
+        }
+        _ => AgentAt::Down(o.detail.clone()),
+    })
 }
 
 const MARKER: &str = "meshtop-probe";
@@ -1051,6 +1095,23 @@ mod tests {
         let s = status_from("e1504g", &def, &cache(0, vec![mp("linux", "e1504g", Reach::Ready, "")]), MIN, &[]);
         assert!(pick(std::slice::from_ref(&s), "builder", true).is_err());
         assert!(pick(std::slice::from_ref(&s), "builder", false).is_ok());
+    }
+
+    #[test]
+    fn agent_follows_the_booted_os() {
+        let seen = |modes| agent_at_seen(Some(&observation(1, modes)));
+        let linux = vec![
+            mp("macos", "mbp14", Reach::Unreachable, "tailscale reports mbp14 offline"),
+            mp("linux", "mbp14-linux", Reach::Ready, "linux via mbp14-linux"),
+        ];
+        assert_eq!(seen(linux), Some(AgentAt::Ssh("mbp14-linux".into())));
+        let windows = vec![
+            mp("linux", "g815", Reach::Unreachable, "timed out"),
+            mp("windows", "windows", Reach::Ready, "windows via windows"),
+        ];
+        assert_eq!(seen(windows), Some(AgentAt::NoAgent("windows".into())));
+        let off = vec![mp("linux", "g815", Reach::Unreachable, "timed out")];
+        assert_eq!(seen(off), Some(AgentAt::Down("linux: timed out".into())));
     }
 
     #[test]

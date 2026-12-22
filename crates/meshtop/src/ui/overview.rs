@@ -65,6 +65,7 @@ fn card(f: &mut Frame, area: Rect, app: &App, i: usize, h: &HostState) {
     let Some(s) = h.snap.as_ref().filter(|_| live) else {
         let (msg, style) = match &h.status {
             Status::Down(reason) => (format!("unreachable: {reason}"), Style::new().fg(Color::Red)),
+            Status::NoAgent(os) => (format!("running {os}, no readings there"), Style::new().fg(MUTED)),
             Status::Up => ("no reading for a while".into(), Style::new().fg(Color::Yellow)),
             Status::Connecting if h.local => ("sampling…".into(), Style::new().fg(MUTED)),
             Status::Connecting => (format!("connecting to {}…", h.cfg.destination()), Style::new().fg(MUTED)),

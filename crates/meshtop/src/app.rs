@@ -7,6 +7,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, Mo
 use ratatui::layout::{Position, Rect};
 
 use crate::config::{Account, Config, Host};
+use crate::hosts::HostDef;
 use crate::model::Snapshot;
 use crate::source::Update;
 use crate::topo::{self, Topology};
@@ -39,10 +40,14 @@ pub enum Status {
     Connecting,
     Up,
     Down(String),
+    /// Up in the named OS, which has no meshtop to sample it.
+    NoAgent(String),
 }
 
 pub struct HostState {
     pub cfg: Host,
+    /// Its registry entry, which names the ssh alias of each OS it boots.
+    pub def: Option<HostDef>,
     pub local: bool,
     pub status: Status,
     pub snap: Option<Snapshot>,
@@ -144,9 +149,10 @@ pub struct App {
 }
 
 impl HostState {
-    pub fn new(cfg: Host, local: bool) -> Self {
+    pub fn new(cfg: Host, def: Option<HostDef>, local: bool) -> Self {
         Self {
             cfg,
+            def,
             local,
             status: Status::Connecting,
             snap: None,
@@ -214,6 +220,7 @@ impl App {
                 h.snap = Some(*snap);
             }
             Update::Down(i, reason) => self.hosts[i].status = Status::Down(reason),
+            Update::NoAgent(i, os) => self.hosts[i].status = Status::NoAgent(os),
             Update::Usage(i, reading) => {
                 let a = &mut self.accounts[i];
                 match reading.as_ref().and_then(|r| r.as_ref().ok()).and_then(|u| u.windows.first()) {

@@ -152,13 +152,7 @@ pub fn run(args: WatchArgs, config_path: Option<PathBuf>) -> Result<i32> {
 
     let (src_tx, src_rx) = mpsc::channel();
     let children = source::Children::default();
-    for (i, h) in resolved.iter().enumerate() {
-        if h.local {
-            source::spawn_local(i, config.activity.clone(), interval, src_tx.clone());
-        } else {
-            source::spawn_remote(i, h.cfg.clone(), interval, src_tx.clone(), children.clone());
-        }
-    }
+    crate::spawn_sources(&resolved, &config, interval, &src_tx, &children);
     drop(src_tx);
     let (tx, rx) = mpsc::channel();
 
@@ -528,6 +522,14 @@ impl Watcher {
             Update::Down(i, reason) => {
                 let h = &mut self.hosts[i];
                 h.agent = Some(Agent::Down(reason));
+                h.logins = None;
+                h.listeners = None;
+                h.jobs = None;
+            }
+            // The registry probe that found the OS also reports it online.
+            Update::NoAgent(i, os) => {
+                let h = &mut self.hosts[i];
+                h.agent = Some(Agent::Down(format!("running {os}, which has no meshtop agent")));
                 h.logins = None;
                 h.listeners = None;
                 h.jobs = None;

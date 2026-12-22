@@ -10,7 +10,7 @@ use ratatui::widgets::canvas::{Canvas, Context, Line as CanvasLine, Points};
 use ratatui::widgets::{Block, BorderType, Cell, Paragraph, Row, Sparkline, Table};
 
 use super::{MUTED, bytes, duration, host_color, load_color, rate, tail, truncate};
-use crate::app::{App, Hit, View, pct};
+use crate::app::{App, Hit, Status, View, pct};
 
 /// Connection kinds in a fixed colour order, so "nix build" is always the
 /// same colour wherever it shows up.
@@ -64,7 +64,11 @@ fn inspector(f: &mut Frame, area: Rect, app: &App) {
     let width = inner.width as usize;
 
     let Some(s) = h.snap.as_ref().filter(|_| h.live(app.interval())) else {
-        f.render_widget(Paragraph::new(Span::styled("offline", MUTED)), inner);
+        let msg = match &h.status {
+            Status::NoAgent(os) => format!("running {os}"),
+            _ => "offline".into(),
+        };
+        f.render_widget(Paragraph::new(Span::styled(msg, MUTED)), inner);
         return;
     };
 

@@ -76,6 +76,7 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
         let (dot, color) = match &h.status {
             _ if h.live(interval) => ("●", host_color(i)),
             Status::Down(_) => ("○", Color::Red),
+            Status::NoAgent(_) => ("◐", host_color(i)),
             _ => ("◌", MUTED),
         };
         let name = Span::raw(h.cfg.name.clone());

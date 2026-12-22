@@ -699,7 +699,8 @@ pub enum JobCmd {
     Supervise { id: String },
 }
 
-/// ssh destination and remote meshtop for a registry or config host.
+/// ssh destination and remote meshtop for a registry or config host: the
+/// alias of the OS a dual-boot host is booted in.
 fn remote(host: &str) -> (String, String) {
     let command = config::load(None)
         .ok()
@@ -709,7 +710,11 @@ fn remote(host: &str) -> (String, String) {
         .ok()
         .and_then(|r| hosts::load(&r).ok())
         .and_then(|f| f.hosts.get(host).cloned())
-        .and_then(|d| d.modes.into_iter().find(|m| m.os != "windows").map(|m| m.ssh))
+        .and_then(|d| match hosts::agent_at(host, &d, Duration::from_secs(30), Duration::from_secs(8)) {
+            hosts::AgentAt::Ssh(dest) => Some(dest),
+            // Dialing the first alias gives the caller ssh's own error.
+            _ => d.modes.into_iter().find(|m| m.os != "windows").map(|m| m.ssh),
+        })
         .unwrap_or_else(|| host.to_string());
     (dest, command)
 }

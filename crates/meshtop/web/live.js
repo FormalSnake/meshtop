@@ -51,6 +51,7 @@
 
   function offline(hs) {
     const msg = hs.status === "down" ? "unreachable: " + (hs.reason || "no answer")
+      : hs.status === "no agent" ? hs.reason + ", no readings there"
       : hs.status === "up" ? "no reading for a while"
       : hs.local ? "sampling…" : "connecting…";
     return h("p", { class: cls("lnote", hs.status === "down" && "bad") }, msg);

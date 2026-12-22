@@ -36,13 +36,7 @@ fn session() -> Result<Arc<Session>> {
 
     let (tx, rx) = mpsc::channel();
     let children = source::Children::default();
-    for (i, h) in hosts.iter().enumerate() {
-        if h.local {
-            source::spawn_local(i, config.activity.clone(), interval, tx.clone());
-        } else {
-            source::spawn_remote(i, h.cfg.clone(), interval, tx.clone(), children.clone());
-        }
-    }
+    crate::spawn_sources(&hosts, &config, interval, &tx, &children);
     let accounts = usage::accounts(&config.usage);
     usage::spawn(accounts.clone(), tx.clone());
     drop(tx);
@@ -86,6 +80,7 @@ pub fn snapshot(detail: Option<&str>) -> Result<Value> {
                 Status::Connecting => ("connecting", None),
                 Status::Up => ("up", None),
                 Status::Down(r) => ("down", Some(r.clone())),
+                Status::NoAgent(os) => ("no agent", Some(format!("running {os}"))),
             };
             let mut snap =
                 h.snap.as_ref().map(|s| serde_json::to_value(s).unwrap_or(Value::Null)).unwrap_or(Value::Null);

@@ -28,6 +28,9 @@ piped. Read stdout line by line; stderr is human text for logs only.
   `snapshot` line.
 - One `meshtop watch` holds one ssh session per configured host, the same
   sessions the TUI would hold. Run one per consumer, not one per viewer.
+- A dual-boot host's session goes to the registry alias of the OS it is
+  booted in and moves with it after a reboot into the other OS. The host
+  keeps one `name`; `os` and `via` say where it is now.
 
 ## Lines
 
@@ -86,7 +89,7 @@ report the field. An empty array means known to be none.
 | `osName` | string or null | e.g. `macOS 27.2.1`, `openSUSE Tumbleweed` |
 | `hostname` | string or null | the machine's own hostname |
 | `via` | string or null | ssh alias that reaches it now (the registry mode for the running OS); null for the local host |
-| `agent` | bool | its meshtop agent is streaming; false means every figure below is null |
+| `agent` | bool | its meshtop agent is streaming; false means every figure below is null, as on a host booted into Windows, which has no meshtop |
 | `seenAt` | ms or null | time of the last reading (host clock) |
 | `uptime` | s or null | |
 | `cpu` | percent or null | all cores |
