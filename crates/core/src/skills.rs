@@ -201,7 +201,8 @@ pub enum EntryState {
     Conflict,
     /// Present and not installed by meshtop, unrelated to the registry.
     Foreign,
-    /// Installed by meshtop, since removed from the registry.
+    /// Installed by meshtop, since removed from the registry or excluded from
+    /// the target.
     Orphan,
     /// A backup or leftover (`*.before-hm`, `*.bak`) sitting in discovery,
     /// where tools load it as a second copy.
@@ -263,7 +264,7 @@ pub fn target_status(reg: &Registry, t: &Target) -> Result<TargetStatus> {
         } else if t.exclude.contains(&name) && !mine.skills.contains_key(&name) {
             (EntryState::Excluded, None)
         } else if let Some(entry) = mine.skills.get(&name) {
-            match reg_skill {
+            match reg_skill.filter(|_| !t.exclude.contains(&name)) {
                 None => (EntryState::Orphan, None),
                 Some(s) => match entry.mode {
                     InstallMode::Link if points_into(&path, &s.path) => (EntryState::Current, None),
@@ -433,6 +434,9 @@ pub fn sync(reg: &Registry, only: Option<&str>, opts: &SyncOptions) -> Result<Ge
         let status = target_status(reg, t)?;
         let mut mine = installed(&t.name);
         generation.previous.insert(t.name.clone(), mine.clone());
+        // A record that outlives its entry would claim whatever another
+        // installer puts there next.
+        mine.skills.retain(|name, _| exists(&dir.join(name)));
 
         for e in &status.entries {
             let path = dir.join(&e.name);
@@ -717,6 +721,50 @@ mod tests {
         assert_eq!(state_of(&f, "beta"), EntryState::Orphan);
         sync(&f.reg, None, &SyncOptions::default()).unwrap();
         assert!(!exists(&disc.join("beta")));
+    }
+
+    #[test]
+    fn a_skill_excluded_after_its_install_is_removed() {
+        let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let mut f = fixture(InstallMode::Link);
+        sync(&f.reg, None, &SyncOptions::default()).unwrap();
+        let disc = f.root.join("discovery");
+        f.reg.manifest.targets[0].exclude = vec!["beta".into()];
+        sync(&f.reg, None, &SyncOptions::default()).unwrap();
+        assert!(!exists(&disc.join("beta")));
+        assert!(exists(&disc.join("alpha")));
+        assert!(f.reg.skills_dir().join("beta/SKILL.md").is_file());
+        assert!(sync(&f.reg, None, &SyncOptions::default()).unwrap().changes.is_empty());
+    }
+
+    #[test]
+    fn an_edited_copy_is_backed_up_when_excluded() {
+        let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let mut f = fixture(InstallMode::Copy);
+        sync(&f.reg, None, &SyncOptions::default()).unwrap();
+        let disc = f.root.join("discovery");
+        std::fs::write(disc.join("beta/SKILL.md"), "local fix").unwrap();
+        f.reg.manifest.targets[0].exclude = vec!["beta".into()];
+        let g = sync(&f.reg, None, &SyncOptions::default()).unwrap();
+        assert!(!exists(&disc.join("beta")));
+        let b = g.changes.iter().find(|c| c.name == "beta").unwrap().backup.clone().unwrap();
+        assert_eq!(std::fs::read_to_string(b.join("SKILL.md")).unwrap(), "local fix");
+    }
+
+    #[test]
+    fn a_foreign_entry_survives_where_an_excluded_skill_was_deleted() {
+        let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let mut f = fixture(InstallMode::Copy);
+        sync(&f.reg, None, &SyncOptions::default()).unwrap();
+        let beta = f.root.join("discovery/beta");
+        std::fs::remove_dir_all(&beta).unwrap();
+        f.reg.manifest.targets[0].exclude = vec!["beta".into()];
+        sync(&f.reg, None, &SyncOptions::default()).unwrap();
+        std::fs::create_dir_all(&beta).unwrap();
+        std::fs::write(beta.join("SKILL.md"), "someone else's").unwrap();
+        sync(&f.reg, None, &SyncOptions::default()).unwrap();
+        assert_eq!(std::fs::read_to_string(beta.join("SKILL.md")).unwrap(), "someone else's");
+        assert_eq!(state_of(&f, "beta"), EntryState::Excluded);
     }
 
     #[test]
