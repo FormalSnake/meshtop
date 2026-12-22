@@ -702,11 +702,13 @@ pub enum JobCmd {
 /// ssh destination and remote meshtop for a registry or config host: the
 /// alias of the OS a dual-boot host is booted in.
 fn remote(host: &str) -> Result<(String, String)> {
-    let command = config::load(None)
+    let cfg = config::load(None).ok().and_then(|c| c.hosts.into_iter().find(|h| h.name == host));
+    let def = Registry::open(None)
         .ok()
-        .and_then(|c| c.hosts.into_iter().find(|h| h.name == host).map(|h| h.command))
-        .unwrap_or_else(|| "meshtop".into());
-    let def = Registry::open(None).ok().and_then(|r| hosts::load(&r).ok()).and_then(|f| f.hosts.get(host).cloned());
+        .and_then(|r| hosts::load(&r).ok())
+        .and_then(|f| f.hosts.get(host).cloned())
+        .or_else(|| cfg.as_ref().and_then(|h| h.def()));
+    let command = cfg.map_or_else(|| "meshtop".into(), |h| h.command);
     let dest = match def {
         None => host.to_string(),
         Some(d) => match hosts::agent_at(host, &d, Duration::from_secs(30), Duration::from_secs(8)) {

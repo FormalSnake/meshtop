@@ -51,6 +51,10 @@ pub struct Host {
     /// The machine's own hostname when it differs from `name`, so the host
     /// meshtop runs on is sampled in process instead of over ssh.
     pub hostname: Option<String>,
+    /// For a dual-boot host, the ssh alias of each OS, as in the registry's
+    /// hosts.toml. Used on a machine that has no registry entry for it.
+    #[serde(default)]
+    pub modes: Vec<crate::hosts::Mode>,
 }
 
 /// Counts processes into one activity label. A process matches when every
@@ -128,6 +132,15 @@ impl Config {
 }
 
 impl Host {
+    /// The host as the registry would describe it, from its own `modes`.
+    pub fn def(&self) -> Option<crate::hosts::HostDef> {
+        (!self.modes.is_empty()).then(|| crate::hosts::HostDef {
+            hostname: self.hostname.clone(),
+            modes: self.modes.clone(),
+            ..Default::default()
+        })
+    }
+
     pub fn destination(&self) -> &str {
         self.ssh.as_deref().unwrap_or(&self.name)
     }

@@ -487,7 +487,17 @@ command = "meshtop"         # optional, meshtop on the remote side
 role = "dev"                # optional, shown next to the name
 hostname = "MacBook-Pro-2"  # optional, the machine's own hostname
 # A host the registry lists with several modes is dialed at the alias of the
-# OS it is booted in, not at `name` or `ssh`.
+# OS it is booted in, not at `name` or `ssh`. On a machine without the
+# registry, list the modes here instead:
+#
+# [[hosts.modes]]
+# os = "macos"
+# ssh = "mbp14"
+#
+# [[hosts.modes]]
+# os = "linux"
+# ssh = "mbp14-linux"
+# hostname = "mbp14-linux"   # what this OS answers `uname -n` with
 
 [[activity]]                 # replaces the built-in rules when present
 label = "nix build"

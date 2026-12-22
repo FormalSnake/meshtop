@@ -169,7 +169,8 @@ fn agent(config: config::Config, interval: f64) -> Result<()> {
 fn resolve_hosts(config: &config::Config, local: &str) -> Vec<HostState> {
     if config.hosts.is_empty() {
         let name = local.split('.').next().unwrap_or(local).to_string();
-        let host = config::Host { name, ssh: None, command: "meshtop".into(), role: None, hostname: None };
+        let host =
+            config::Host { name, ssh: None, command: "meshtop".into(), role: None, hostname: None, modes: Vec::new() };
         return vec![HostState::new(host, None, true)];
     }
     let registry = Registry::open(None).and_then(|r| hosts::load(&r)).ok();
@@ -177,7 +178,7 @@ fn resolve_hosts(config: &config::Config, local: &str) -> Vec<HostState> {
         .hosts
         .iter()
         .map(|h| {
-            let def = registry.as_ref().and_then(|f| f.hosts.get(&h.name)).cloned();
+            let def = registry.as_ref().and_then(|f| f.hosts.get(&h.name)).cloned().or_else(|| h.def());
             // The registry knows the hostname of every OS the host boots.
             let local = h.is_local(local) || def.as_ref().is_some_and(|d| hosts::is_local(&h.name, d));
             HostState::new(h.clone(), def, local)
