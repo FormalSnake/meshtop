@@ -701,22 +701,24 @@ pub enum JobCmd {
 
 /// ssh destination and remote meshtop for a registry or config host: the
 /// alias of the OS a dual-boot host is booted in.
-fn remote(host: &str) -> (String, String) {
+fn remote(host: &str) -> Result<(String, String)> {
     let command = config::load(None)
         .ok()
         .and_then(|c| c.hosts.into_iter().find(|h| h.name == host).map(|h| h.command))
         .unwrap_or_else(|| "meshtop".into());
-    let dest = Registry::open(None)
-        .ok()
-        .and_then(|r| hosts::load(&r).ok())
-        .and_then(|f| f.hosts.get(host).cloned())
-        .and_then(|d| match hosts::agent_at(host, &d, Duration::from_secs(30), Duration::from_secs(8)) {
-            hosts::AgentAt::Ssh(dest) => Some(dest),
+    let def = Registry::open(None).ok().and_then(|r| hosts::load(&r).ok()).and_then(|f| f.hosts.get(host).cloned());
+    let dest = match def {
+        None => host.to_string(),
+        Some(d) => match hosts::agent_at(host, &d, Duration::from_secs(30), Duration::from_secs(8)) {
+            hosts::AgentAt::Ssh(dest) => dest,
+            hosts::AgentAt::NoAgent(os) => bail!("{host} is running {os}, which has no meshtop"),
             // Dialing the first alias gives the caller ssh's own error.
-            _ => d.modes.into_iter().find(|m| m.os != "windows").map(|m| m.ssh),
-        })
-        .unwrap_or_else(|| host.to_string());
-    (dest, command)
+            hosts::AgentAt::Down(_) => {
+                d.modes.into_iter().find(|m| m.os != "windows").map_or_else(|| host.to_string(), |m| m.ssh)
+            }
+        },
+    };
+    Ok((dest, command))
 }
 
 pub(crate) struct RemoteOut {
@@ -728,7 +730,7 @@ pub(crate) struct RemoteOut {
 
 /// Runs `meshtop <args>` on `host`, bounded by `limit`, capturing output.
 pub(crate) fn remote_call(host: &str, args: &[String], stdin: Option<String>, limit: Duration) -> Result<RemoteOut> {
-    let (dest, command) = remote(host);
+    let (dest, command) = remote(host)?;
     for a in args {
         if !a.chars().all(|c| c.is_ascii_alphanumeric() || "-_.=:/".contains(c)) {
             bail!("argument {a:?} is not safe to pass over ssh");
@@ -826,7 +828,7 @@ fn job_json(s: &jobs::Status) -> serde_json::Value {
 /// as it comes, for `--follow`. A signal here ends the ssh session, which
 /// ends the remote command.
 fn stream_remote(host: &str, args: &[String]) -> Result<i32> {
-    let (dest, command) = remote(host);
+    let (dest, command) = remote(host)?;
     for a in args {
         if !a.chars().all(|c| c.is_ascii_alphanumeric() || "-_.=:/".contains(c)) {
             bail!("argument {a:?} is not safe to pass over ssh");

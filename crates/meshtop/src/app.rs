@@ -220,7 +220,14 @@ impl App {
                 h.snap = Some(*snap);
             }
             Update::Down(i, reason) => self.hosts[i].status = Status::Down(reason),
-            Update::NoAgent(i, os) => self.hosts[i].status = Status::NoAgent(os),
+            Update::Dialing(..) => {}
+            Update::NoAgent(i, os) => {
+                // Readings from the other OS say nothing about this one.
+                let h = &mut self.hosts[i];
+                h.status = Status::NoAgent(os);
+                h.snap = None;
+                h.seen = None;
+            }
             Update::Usage(i, reading) => {
                 let a = &mut self.accounts[i];
                 match reading.as_ref().and_then(|r| r.as_ref().ok()).and_then(|u| u.windows.first()) {

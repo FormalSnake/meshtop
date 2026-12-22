@@ -5,7 +5,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Cell, Paragraph, Row, Table};
 
 use super::{MUTED, bar, bytes, duration, host_color, load_color, rate, truncate};
-use crate::app::{App, Sort, pct};
+use crate::app::{App, Sort, Status, pct};
 use crate::model::Snapshot;
 
 pub fn draw(f: &mut Frame, area: Rect, app: &App) {
@@ -13,7 +13,11 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) {
     let color = host_color(app.selected);
     let Some(s) = h.snap.as_ref() else {
         let block = panel(&h.cfg.name, color);
-        f.render_widget(Paragraph::new(Span::styled("no reading yet", MUTED)).block(block), area);
+        let msg = match &h.status {
+            Status::NoAgent(os) => format!("running {os}, no readings there"),
+            _ => "no reading yet".into(),
+        };
+        f.render_widget(Paragraph::new(Span::styled(msg, MUTED)).block(block), area);
         return;
     };
 

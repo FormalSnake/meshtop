@@ -294,6 +294,11 @@ pub fn agent_at(name: &str, def: &HostDef, max_age: Duration, timeout: Duration)
     if def.modes.len() < 2 {
         return AgentAt::Ssh(first());
     }
+    // The local probe has no alias; other callers reach this machine by the
+    // mode of the OS it runs.
+    if is_local(name, def) {
+        return AgentAt::Ssh(def.modes.iter().find(|m| m.os == local_os()).map_or_else(first, |m| m.ssh.clone()));
+    }
     match observe(name, def, max_age, timeout) {
         Ok(c) => agent_at_seen(c.latest.as_ref()).unwrap_or_else(|| AgentAt::Ssh(first())),
         Err(_) => AgentAt::Ssh(first()),

@@ -18,6 +18,8 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 pub enum Update {
     Snapshot(usize, Box<Snapshot>),
     Down(usize, String),
+    /// The ssh destination host `n` is being sampled through from now on.
+    Dialing(usize, String),
     /// Host `n` is up in the named OS, which has no meshtop to sample it.
     NoAgent(usize, String),
     /// A plan usage reading for account `n`; `None` while signed out.
@@ -69,17 +71,22 @@ pub fn spawn_remote(
     thread::spawn(move || {
         loop {
             let at = match &def {
-                Some(def) => hosts::agent_at(&host.name, def, BOOT_MAX_AGE, PROBE_TIMEOUT),
-                None => AgentAt::Ssh(host.destination().to_string()),
+                Some(def) if def.modes.len() > 1 => hosts::agent_at(&host.name, def, BOOT_MAX_AGE, PROBE_TIMEOUT),
+                _ => AgentAt::Ssh(host.destination().to_string()),
             };
             let update = match at {
-                AgentAt::Ssh(dest) => Update::Down(
-                    index,
-                    match run_remote(index, &host, &dest, interval, &tx, &children, slot) {
-                        Ok(reason) => reason,
-                        Err(e) => e.to_string(),
-                    },
-                ),
+                AgentAt::Ssh(dest) => {
+                    if tx.send(Update::Dialing(index, dest.clone())).is_err() {
+                        return;
+                    }
+                    Update::Down(
+                        index,
+                        match run_remote(index, &host, &dest, interval, &tx, &children, slot) {
+                            Ok(reason) => reason,
+                            Err(e) => e.to_string(),
+                        },
+                    )
+                }
                 AgentAt::NoAgent(os) => Update::NoAgent(index, os),
                 AgentAt::Down(reason) => Update::Down(index, reason),
             };

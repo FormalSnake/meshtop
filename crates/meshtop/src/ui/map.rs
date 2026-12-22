@@ -569,7 +569,13 @@ fn node_label(ctx: &mut Context, app: &App, i: usize, q: V3, sc: &Scene, inner: 
                 below.push(Line::from(spans));
             }
         }
-        None => below.push(Line::from(Span::styled("offline", MUTED))),
+        None => below.push(Line::from(Span::styled(
+            match &h.status {
+                Status::NoAgent(os) => format!("running {os}"),
+                _ => "offline".into(),
+            },
+            MUTED,
+        ))),
     }
 
     let head_y = y + rr + 1.0;

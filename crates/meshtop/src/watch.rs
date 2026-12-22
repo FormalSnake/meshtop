@@ -526,6 +526,7 @@ impl Watcher {
                 h.listeners = None;
                 h.jobs = None;
             }
+            Update::Dialing(i, dest) => self.hosts[i].destination = Some(dest),
             // The registry probe that found the OS also reports it online.
             Update::NoAgent(i, os) => {
                 let h = &mut self.hosts[i];
