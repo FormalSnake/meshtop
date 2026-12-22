@@ -141,10 +141,12 @@ pub fn run(args: WatchArgs, config_path: Option<PathBuf>) -> Result<i32> {
     }
     // Other machines reach this one by its registry alias for the OS it runs.
     for h in list.iter_mut().filter(|h| h.local) {
-        let mode = registry
-            .as_ref()
-            .and_then(|f| f.hosts.get(&h.name))
-            .and_then(|d| d.modes.iter().find(|m| m.os == hosts::local_os()).map(|m| m.ssh.clone()));
+        let def = resolved
+            .iter()
+            .find(|r| r.cfg.name == h.name)
+            .and_then(|r| r.def.as_ref())
+            .or_else(|| registry.as_ref().and_then(|f| f.hosts.get(&h.name)));
+        let mode = def.and_then(|d| d.modes.iter().find(|m| m.os == hosts::local_os()).map(|m| m.ssh.clone()));
         if mode.is_some() {
             h.destination = mode;
         }
