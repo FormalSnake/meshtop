@@ -165,7 +165,7 @@ fn docker(s: &Service, args: &[&str]) -> std::io::Result<Output> {
         return Command::new("docker").args(args).output();
     };
     let quoted: Vec<String> = args.iter().map(|a| format!("'{}'", a.replace('\'', r"'\''"))).collect();
-    Command::new("ssh")
+    crate::hosts::ssh()
         .args(["-T", "-o", "BatchMode=yes", "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=5"])
         .arg(dest)
         .arg(format!("docker {}", quoted.join(" ")))

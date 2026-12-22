@@ -729,7 +729,7 @@ pub(crate) fn remote_call(host: &str, args: &[String], stdin: Option<String>, li
             bail!("argument {a:?} is not safe to pass over ssh");
         }
     }
-    let mut child = Command::new("ssh")
+    let mut child = hosts::ssh()
         .args([
             "-T",
             "-o",
@@ -828,7 +828,7 @@ fn stream_remote(host: &str, args: &[String]) -> Result<i32> {
         }
     }
     let stop = hosts::cancel_on_signal();
-    let mut child = Command::new("ssh")
+    let mut child = hosts::ssh()
         .args(["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=5"])
         .args(["-o", "ServerAliveCountMax=3", "-o", "LogLevel=ERROR"])
         .arg(&dest)

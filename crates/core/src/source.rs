@@ -1,5 +1,5 @@
 use std::io::{BufRead, BufReader, Read};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -72,7 +72,7 @@ fn run_remote(
     children: &Children,
     slot: usize,
 ) -> anyhow::Result<String> {
-    let mut child = Command::new("ssh")
+    let mut child = crate::hosts::ssh()
         .args([
             "-T",
             "-o",

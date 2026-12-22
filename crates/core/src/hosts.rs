@@ -407,9 +407,18 @@ pub fn tailscale_peers() -> Option<Vec<(Vec<String>, Peer)>> {
     Some(peers)
 }
 
+/// An `ssh` that never asks anything. A `ProxyJump` runs a second ssh without the first one's
+/// `BatchMode`, and that one asks about an unknown host key on the terminal, over the TUI. Sent to
+/// an askpass that fails, the question is a refusal both of them report.
+pub fn ssh() -> Command {
+    let mut cmd = Command::new("ssh");
+    cmd.envs([("SSH_ASKPASS", "false"), ("SSH_ASKPASS_REQUIRE", "force")]);
+    cmd
+}
+
 /// The machine an ssh alias points at, per `ssh -G`.
 fn ssh_hostname(alias: &str) -> String {
-    run_bounded(Command::new("ssh").args(["-G", alias]), Duration::from_secs(3))
+    run_bounded(ssh().args(["-G", alias]), Duration::from_secs(3))
         .and_then(|o| {
             String::from_utf8_lossy(&o.stdout)
                 .lines()
@@ -490,7 +499,7 @@ pub fn probe_mode(
         let seen = p.last_seen.as_deref().map(|s| format!(", last seen {s}")).unwrap_or_default();
         return base(Reach::Unreachable, format!("tailscale reports {} offline{seen}", mode.ssh));
     }
-    let mut cmd = Command::new("ssh");
+    let mut cmd = ssh();
     cmd.args(["-T", "-o", "BatchMode=yes", "-o", "LogLevel=ERROR", "-o", "StrictHostKeyChecking=yes"])
         .arg("-o")
         .arg(format!("ConnectTimeout={}", timeout.as_secs().max(1)))
@@ -784,7 +793,7 @@ pub fn run_check(s: &HostStatus, cmd: &str, timeout: Duration) -> Result<(), Str
         c.args(["-c", cmd]);
         c
     } else {
-        let mut c = Command::new("ssh");
+        let mut c = ssh();
         c.args(["-T", "-o", "BatchMode=yes", "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=8"])
             .arg(s.via.as_deref().unwrap_or(&s.name))
             .arg(cmd);
