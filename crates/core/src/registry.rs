@@ -51,12 +51,14 @@ pub struct External {
 pub struct MemoryViews {
     pub claude_view: Option<String>,
     pub codex_view: Option<String>,
+    /// Rule files copied into the Codex view, which is the only global file Codex loads.
+    pub codex_rules: Vec<String>,
     pub max_index_lines: usize,
 }
 
 impl Default for MemoryViews {
     fn default() -> Self {
-        Self { claude_view: None, codex_view: None, max_index_lines: 80 }
+        Self { claude_view: None, codex_view: None, codex_rules: Vec::new(), max_index_lines: 80 }
     }
 }
 
