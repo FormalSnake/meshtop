@@ -4,6 +4,13 @@ import DesktopStreamCore
 import Foundation
 import VideoToolbox
 
+enum EncodeResult {
+  case frame(EncodedFrame)
+  /// The encoder left the picture out to hold its rate.
+  case dropped
+  case failed
+}
+
 struct EncodedFrame {
   /// Annex B; a key frame starts with its parameter sets.
   let data: Data
@@ -44,7 +51,7 @@ final class Encoder {
     set(kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: Int32.max))
     set(kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, NSNumber(value: 0))
     update(bitrate: bitrate, fps: fps)
-    VTCompressionSessionPrepareToEncodeFrames(session)
+    guard VTCompressionSessionPrepareToEncodeFrames(session) == noErr else { return nil }
   }
 
   deinit {
@@ -69,18 +76,18 @@ final class Encoder {
     set(kVTCompressionPropertyKey_MinAllowedFrameQP, NSNumber(value: floor))
   }
 
-  /// `completion` runs on a VideoToolbox thread, once per frame and in order; nil when the
-  /// encoder dropped the frame.
-  func encode(_ buffer: CVPixelBuffer, micros: UInt64, key: Bool, completion: @escaping (EncodedFrame?) -> Void) {
+  /// `completion` runs on a VideoToolbox thread, once per frame and in order.
+  func encode(_ buffer: CVPixelBuffer, micros: UInt64, key: Bool, completion: @escaping (EncodeResult) -> Void) {
     let properties = key ? [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary : nil
     let status = VTCompressionSessionEncodeFrame(
       session, imageBuffer: buffer, presentationTimeStamp: CMTime(value: CMTimeValue(micros), timescale: 1_000_000),
       duration: .invalid, frameProperties: properties, infoFlagsOut: nil
     ) { [codec] status, _, sample in
-      guard status == noErr, let sample else { return completion(nil) }
-      completion(Encoder.frame(from: sample, codec: codec))
+      guard status == noErr else { return completion(.failed) }
+      guard let sample else { return completion(.dropped) }
+      completion(Encoder.frame(from: sample, codec: codec).map(EncodeResult.frame) ?? .failed)
     }
-    if status != noErr { completion(nil) }
+    if status != noErr { completion(.failed) }
   }
 
   private static func frame(from sample: CMSampleBuffer, codec: VideoCodec) -> EncodedFrame? {

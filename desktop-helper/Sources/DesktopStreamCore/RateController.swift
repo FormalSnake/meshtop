@@ -24,6 +24,9 @@ public struct RateController {
   /// Bits per pixel per frame below which moving desktop content turns to mush.
   static let motionBitsPerPixel = 0.022
   static let largeFrameBytes = 24_000
+  /// With no more than this in flight, a frame's delay is the link's own to within an eighth of
+  /// what a large frame takes.
+  static let probeBytes = largeFrameBytes / 8
 
   public var ceiling: Int { min(40_000_000, max(2_000_000, Int(Double(pixels) * 60 * 0.12))) }
   public private(set) var bitrate: Int
@@ -37,6 +40,9 @@ public struct RateController {
   private var inflightBytes = 0
   private var delaySamples: [(at: Double, delay: Double)] = []
   private var smoothedDelay: Double?
+  private var probes: [(at: Double, delay: Double)] = []
+  /// The last known round trip, which may be out of date.
+  private var roundTrip: Double?
   private var acked: [(at: Double, bytes: Int)] = []
   private var sent: [(at: Double, bytes: Int)] = []
   private var slowStart = true
@@ -78,7 +84,6 @@ public struct RateController {
     var delay: Double?
     var bytes = 0
     var ahead = 0
-    var sentAt = now
     let previousAck = lastAckAt
     lastAckAt = now
     while let first = inflight.first, first.sequence <= sequence {
@@ -87,7 +92,6 @@ public struct RateController {
       acked.append((now, first.bytes))
       if first.sequence == sequence {
         delay = now - first.sentAt
-        sentAt = first.sentAt
         bytes = first.bytes
         ahead = first.ahead
       }
@@ -96,26 +100,38 @@ public struct RateController {
     noteDecodeQueue(decodeQueue, now: now)
     guard let delay else { return }
 
+    if ahead <= RateController.probeBytes { probes.append((now, delay)) }
+    probes.removeAll { now - $0.at > 10 }
+    let freshRoundTrip = probes.map(\.delay).min()
+    roundTrip = freshRoundTrip ?? roundTrip
     if bytes >= RateController.largeFrameBytes {
       // A large frame's delay is mostly its own transfer time, which measures the link rather
       // than a queue: it sets the rate and is left out of the congestion signal.
       // Frames before it had to drain first, so its own transfer starts at their acknowledgement.
       // Acknowledgements can arrive in a bunch, which makes that look instant: everything that was
       // in flight also had to fit in the time since the frame was sent.
-      let sinceSent = now - sentAt - (baseDelay ?? 0)
-      let alone = max(min(sinceSent, now - previousAck), 0.004)
-      let rate = min(Double(bytes) / alone, Double(ahead) / max(sinceSent, 0.004)) * 8
-      let transfer = Double(bytes * 8) / rate
-      if rate * 0.7 > Double(bitrate) {
-        bitrate = min(ceiling, Int(rate * 0.7))
-      } else if transfer > 0.15 {
-        // Shorter ones are mostly jitter.
-        measured = (now, rate)
-        if rate * 0.9 < Double(bitrate) { lower(to: rate * 0.9, now: now) }
+      func linkRate(roundTrip: Double) -> Double {
+        let sinceSent = delay - roundTrip
+        let alone = max(min(sinceSent, now - previousAck), 0.004)
+        return min(Double(bytes) / alone, Double(ahead) / max(sinceSent, 0.004)) * 8
       }
-      return
+      // Without a recent round trip the rate is only raised on what is certain, and only lowered
+      // on what the last known one does not explain.
+      let atLeast = linkRate(roundTrip: freshRoundTrip ?? 0)
+      if atLeast * 0.7 > Double(bitrate) {
+        bitrate = min(ceiling, Int(atLeast * 0.7))
+        return
+      }
+      let transfer = Double(bytes * 8) / atLeast
+      let likely = linkRate(roundTrip: roundTrip ?? 0)
+      // Shorter ones are mostly jitter.
+      if Double(bytes * 8) / likely > 0.15 {
+        measured = (now, likely)
+        if likely * 0.9 < Double(bitrate) { lower(to: likely * 0.9, now: now) }
+      }
+      // On a fast link this is an ordinary frame, whose delay says as much as any other.
+      if transfer > 0.05 { return }
     }
-    // Only small frames: a large one's own transfer would pass for the link's base delay.
     delaySamples.append((now, delay))
     delaySamples.removeAll { now - $0.at > 10 }
     baseDelay = delaySamples.map(\.delay).min()

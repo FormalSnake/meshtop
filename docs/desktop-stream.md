@@ -83,8 +83,11 @@ The app is found beside the `meshtop` binary, beside its `bin` directory, in
 
 ## Wire format
 
-Both directions carry frames: `u32 length (big endian) | u8 type | payload`.
-The length counts the type byte. Unknown types are skipped. JSON payloads are
+Both directions carry frames: `u32 length | u8 type | payload`. Every integer
+on the wire is unsigned and big endian, in the payloads too. The length counts
+the type byte and is at least 1 and at most 16,777,216 (16 MiB); a reader that
+meets another length closes the connection, since it cannot find the next
+frame. A frame can arrive in any number of pieces. Unknown types are skipped. JSON payloads are
 UTF-8 objects; unknown keys are ignored.
 
 Host to viewer:
@@ -92,7 +95,7 @@ Host to viewer:
 | type | name | payload |
 |---|---|---|
 | 1 | hello | `{version, displays}`, first message of a working stream |
-| 2 | config | `{display, width, height, codec, input, fellBack}`, before the first video frame and again whenever one of them changes |
+| 2 | config | `{display, width, height, codec, input, fellBack}`, before the first video frame and again whenever one of them changes, see below |
 | 3 | video | 17 byte header, then one access unit of `config.codec` in Annex B |
 | 4 | stats | `{bitrate, fps, scale}`, what the rate control is aiming at |
 | 5 | unavailable | `{reason, detail?, displays?}`, then the stream ends |
@@ -105,7 +108,7 @@ Viewer to host:
 | type | name | payload |
 |---|---|---|
 | 16 | configure | `{display, viewport: {width, height}, scale, mode, viewOnly, codecs?}` |
-| 17 | ack | `u32 sequence`, `u8 decodeQueue`, one per video frame |
+| 17 | ack | 5 bytes: `u32` sequence, `u8` frames waiting in the decoder (255 for more), one per video frame |
 | 18 | input | one input event, below |
 | 19 | keyframe | empty: the viewer lost its decoder state |
 
@@ -131,16 +134,48 @@ was asked for and Accessibility is off.
 `"h264"`. The host takes the first one it can encode, skips names it does not
 know and falls back to H.264, which is also what a viewer without the list
 gets. A viewer that finds out later that it cannot decode a codec sends
-`configure` again without it. H.265 pictures go up to 8192 by 4320, H.264 up
-to 4096 by 2304; a larger one is scaled down to fit.
+`configure` again without it, and ignores (but acknowledges) video until the
+`config` that answers it. The host can also go from H.265 to H.264 by itself,
+when its encoder fails; when H.264 fails too, the stream ends with
+`unavailable`, reason `encoder`. A failed codec is not tried again in that
+session. H.265 pictures go up to 8192 by 4320, H.264 up to 4096 by 2304; a
+larger one is scaled down to fit.
 
-The video header: `u8 flags` (1 key frame, 2 refinement), `u32 sequence`,
-`u64` capture time in host microseconds, `u32` the `n` of the last input event
-applied before the capture. Key frames carry their parameter sets (VPS too for
-H.265), and `config.codec` is the RFC 6381 string for them: `avc1.PPCCLL` or
-`hvc1.1.6.L150.B0`. No frame is reordered. There are no periodic key frames: the
-transport is reliable, so one is sent at the start, after a resize and on a
-`keyframe` request.
+The video header is 17 bytes:
+
+| offset | type | field |
+|---|---|---|
+| 0 | `u8` | flags: 1 key frame, 2 refinement (the same picture again, sharper); other bits are 0 |
+| 1 | `u32` | sequence |
+| 5 | `u64` | capture time on the host's monotonic clock, in microseconds |
+| 13 | `u32` | the `n` of the last input event applied before the capture, 0 for none |
+
+The access unit starts at offset 17, with every NAL unit behind a start code.
+
+`sequence` grows with every picture given to the encoder and wraps after
+2^32 - 1. The encoder leaves pictures out, so numbers are missing from the
+stream: a gap is not a lost frame, and nothing refers to the missing picture.
+A viewer decodes every frame it receives, in order, and must not ask for a key
+frame because of a gap. It acknowledges every video frame it receives, also
+one it cannot decode or throws away, with that frame's own number. An
+acknowledgement also covers every earlier frame.
+
+Key frames carry their parameter sets (SPS and PPS, for H.265 VPS, SPS and
+PPS) in front of the picture, and `config.codec` is the RFC 6381 string for
+them: `avc1.PPCCLL` or `hvc1.1.6.L150.B0`. An H.265 string always starts with
+`hvc1.`. No frame is reordered.
+
+A `config` with another `display`, `width`, `height` or `codec` starts a new
+coded sequence: the next video frame is a key frame, and nothing after it
+refers to a frame before it. The viewer sets up a new decoder and drops what
+it still held. This also happens without a `configure`, when the rate control
+changes the picture's size or the host changes codec. A `config` that only
+changes `input` or `fellBack` leaves the video as it is.
+
+There are no periodic key frames: the transport is reliable, so other than
+that one is only sent on a `keyframe` request, for a still screen too. A
+decoder that starts in the middle skips frames until a key frame. Frames that
+were already on their way can arrive before the one that was asked for.
 
 Input events are JSON with `t`: `p` pointer (`x`, `y` as fractions of the
 shown picture, `b` button mask: 1 primary, 2 secondary, 4 middle), `w` wheel
@@ -176,9 +211,18 @@ viewer can take it:
   carries in the base delay plus 120 ms. Over the cap, the newest captured
   picture waits and replaces any older one: late frames are skipped, not
   queued.
-- Bitrate starts at 1.5 Mbit/s. A large frame's transfer time measures the
-  link: it lifts the start, and lowers the rate when the transfer took over
-  150 ms. While the queueing delay stays under 30 ms the rate grows by a
+- Bitrate starts at 1.5 Mbit/s. The transfer of a large frame (24,000 bytes or
+  more) measures the link: 70% of it lifts the rate, and 90% of it lowers the
+  rate when the transfer took over 150 ms. The transfer is the delay without
+  the round trip, and the round trip is only taken from frames sent with at
+  most 3,000 bytes in flight, themselves included: a larger frame's delay
+  holds its own transfer. When there was none in the last ten seconds, the
+  round trip counts as 0 for lifting the rate and as the last known one for
+  lowering it. The rate is the lower of two: the frame's bytes over the time
+  since the previous acknowledgement, and all bytes in flight when it was sent
+  over the time since then. A large frame whose transfer took 50 ms or less
+  also counts as any other for the queueing delay; a slower one does not.
+- While the queueing delay stays under 30 ms the rate grows by a
   quarter per step, and by 5% near the rate the link last failed to carry.
   Over 100 ms it drops to 75%, or to 90% of what was acknowledged in the last
   second when that is lower, but never by more than half.
@@ -188,11 +232,18 @@ viewer can take it:
   frame rate.
 - A change that is too large for the link (a new page, a switched window) is
   encoded coarsely, so that it arrives within about a third of a second.
-- When the picture stops changing, it is encoded again until that adds
-  nothing: three repeats in a row that are almost empty. A repeat may be larger
-  than the one before.
+- When the picture stops changing for 100 ms, it is encoded again at 10 to 30
+  frames a second until that adds nothing: five repeats in a row that count as
+  settled. With P the pixels of the encoded picture, a repeat counts when it is
+  under P/6000 bytes, or when it is at most 10% larger than the one before and
+  either under P/1200, or under P/300 and at least 90% of the one before. Any
+  other repeat starts the count again. Refining also ends once the repeats add
+  up to P/2 bytes. It starts over with every frame that is not a repeat, key
+  frames of a still screen included.
+- A picture the encoder dropped is encoded again, unless a newer one went to
+  the encoder since. A dropped key frame is owed for the newest picture.
 
-The repeats run with a bitrate far above the link's and are paced by the
+The repeats run with an encoder bitrate of 30 Mbit/s, and are paced by the
 acknowledgements alone. The low-latency encoder pays for a frame over its
 budget by sending almost empty frames, or none, for as long as the excess
 lasts. Held to the link's rate it does that right after a large change, and a

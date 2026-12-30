@@ -57,8 +57,7 @@ final class Session {
   private var source: FrameSource?
   private var sourceLayout: String?
   private var encoder: Encoder?
-  private var videoCodec = VideoCodec.h264
-  private var failedCodecs = Set<VideoCodec>()
+  private var choice = CodecChoice()
   private var codec: String?
   private var announced: StreamConfig?
   private var forceKey = true
@@ -196,7 +195,7 @@ final class Session {
 
   private func apply(_ next: Configure) {
     request = next
-    videoCodec = next.codecChoices.first { !failedCodecs.contains($0) } ?? .h264
+    choice.request(next.codecChoices)
     if next.viewOnly {
       pendingCopy = nil
       injector.releaseAll()
@@ -239,7 +238,7 @@ final class Session {
         1, Double(max(1, request.viewport.width)) / pixelWidth, Double(max(1, request.viewport.height)) / pixelHeight)
     default: factor = request.scaleFactor
     }
-    let limit = videoCodec.limit
+    let limit = choice.codec.limit
     factor = min(factor, limit.width / pixelWidth, limit.height / pixelHeight)
     let size = (width: Session.even(pixelWidth * factor), height: Session.even(pixelHeight * factor))
     if size != base {
@@ -257,13 +256,10 @@ final class Session {
     let height = Session.even(Double(base.height) * plan.scale)
     let resized = encoder?.width != width || encoder?.height != height
     let replaced = source == nil || sourceLayout != target.layout
-    if resized || replaced || encoder?.codec != videoCodec {
-      guard let next = Encoder(codec: videoCodec, width: width, height: height, fps: plan.fps, bitrate: plan.bitrate)
+    if resized || replaced || encoder?.codec != choice.codec {
+      guard let next = Encoder(codec: choice.codec, width: width, height: height, fps: plan.fps, bitrate: plan.bitrate)
       else {
-        guard videoCodec != .h264 else { return refuse("encoder") }
-        failedCodecs.insert(videoCodec)
-        videoCodec = .h264
-        return reconcile()
+        return settle(choice.encoderFailed())
       }
       encoder = next
       codec = nil
@@ -317,6 +313,14 @@ final class Session {
       }
     } else if resized {
       source?.resize(width: width, height: height)
+    }
+  }
+
+  private func settle(_ failure: CodecChoice.Failure) {
+    switch failure {
+    case .retry: break
+    case .switched: reconcile()
+    case .exhausted: refuse("encoder")
     }
   }
 
@@ -386,32 +390,39 @@ final class Session {
     let inputSequence = inputs.last { $0.micros <= micros }?.sequence ?? 0
     lastEncodeAt = now
     encoding += 1
+    var changed = 0
     if refine {
       encoder.coarsen(to: RateController.finestQp)
     } else {
       // Also for a key frame of a still screen, which arrives as coarse as any other large change.
       refiner.pictureChanged()
-      encoder.coarsen(to: controller.finestQp(changedPixels: key ? encoder.width * encoder.height : changedPixels))
+      changed = key ? encoder.width * encoder.height : changedPixels
+      encoder.coarsen(to: controller.finestQp(changedPixels: changed))
       changedPixels = 0
     }
-    encoder.encode(buffer, micros: micros, key: key) { [weak self, weak encoder] frame in
+    encoder.encode(buffer, micros: micros, key: key) { [weak self, weak encoder, changed] result in
       self?.queue.async {
         guard let self else { return }
         self.encoding -= 1
         guard !self.closed, let encoder, encoder === self.encoder else { return }
-        guard let frame else {
-          if key { self.forceKey = true }
-          // A dropped picture is tried again unless a newer one is waiting.
-          if !refine, self.pending == nil { self.pending = (buffer, micros) }
-          return
+        var encoded: EncodedFrame?
+        if case .frame(let frame) = result { encoded = frame }
+        // Without its parameter sets a stream cannot start.
+        guard let frame = encoded, self.codec != nil || frame.codec != nil else {
+          if key || encoded != nil { self.forceKey = true }
+          self.changedPixels = min(encoder.width * encoder.height, self.changedPixels + changed)
+          // Tried again, but never after a newer picture that went to the encoder meanwhile. A key
+          // frame that got lost is owed for whatever picture is the newest.
+          if self.pending == nil, let newest = self.lastBuffer, self.forceKey || !refine && newest === buffer {
+            self.pending = (newest, newest === buffer ? micros : hostMicros())
+          }
+          if case .dropped = result { return }
+          return self.settle(self.choice.pictureFailed())
         }
+        self.choice.encoded()
         if frame.key, let codec = frame.codec {
           self.codec = codec
           self.announce()
-        }
-        guard self.codec != nil else {
-          self.forceKey = true
-          return
         }
         let flags = (frame.key ? VideoHeader.keyFlag : 0) | (refine ? VideoHeader.refineFlag : 0)
         let header = VideoHeader(flags: flags, sequence: number, captureMicros: micros, inputSequence: inputSequence)
