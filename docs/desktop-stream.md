@@ -126,6 +126,8 @@ What differs from macOS:
 - When no picture came for 8 seconds the stream ends with `not_on_screen`. That
   is a session behind another one, or a locked one without `allowed-at-lock`.
 - A viewer that is view only does not wake a display that is off.
+- Behind the lock Dwerg turns the displays off after `screen-off`, also while
+  somebody watches. The picture stands still then, and any input lights them.
 - Text that needs `virtual-keyboard-v1` is dropped at the lock screen. Keys of
   the layout arrive there.
 - Apple's encoder takes at most 4096 by 4096 pixels, so all displays together
