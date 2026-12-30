@@ -94,7 +94,7 @@ Host to viewer:
 
 | type | name | payload |
 |---|---|---|
-| 1 | hello | `{version, displays}`, first message of a working stream |
+| 1 | hello | `{version, displays, lossReports}`, first message of a working stream; `lossReports` is true when the host understands the loss byte of an ack |
 | 2 | config | `{display, width, height, codec, input, fellBack}`, before the first video frame and again whenever one of them changes, see below |
 | 3 | video | 17 byte header, then one access unit of `config.codec` in Annex B |
 | 4 | stats | `{bitrate, fps, scale}`, what the rate control is aiming at |
@@ -168,7 +168,8 @@ sends the video as datagrams and repairs the loss itself adds it, also when it
 is 0. Such a hop acknowledges a frame after the round trip and the queueing of
 the link, without the time its repairs took. Without the byte the host takes
 the stream to run over TCP all the way. A host that does not know the byte
-ignores it.
+ignores it and says nothing about `lossReports` in its hello, so the hop has to
+show it heavy loss as delay.
 
 Key frames carry their parameter sets (SPS and PPS, for H.265 VPS, SPS and
 PPS) in front of the picture, and `config.codec` is the RFC 6381 string for
@@ -225,7 +226,8 @@ can take it:
 - Bitrate starts at 1.5 Mbit/s. The transfer of a large frame (24,000 bytes or
   more) measures the link: 70% of it lifts the rate (over datagrams by at most a
   quarter per frame), and 90% of it lowers the rate when the transfer took over
-  150 ms. The transfer is the delay without
+  150 ms. With an excess loss of 5% or more it does not lift the rate. The
+  transfer is the delay without
   the round trip, and the round trip is only taken from frames sent with at
   most 3,000 bytes in flight, themselves included: a larger frame's delay
   holds its own transfer. When there was none in the last ten seconds, the
@@ -250,11 +252,13 @@ can take it:
   queueing delay is not looked at: the rate drops to what got through, the bytes
   acknowledged in the last second times one minus the loss, when that is lower,
   but never by more than half. This happens no sooner than a second after any
-  other drop. Three seconds after such a drop, which is also the earliest for
-  the next one, the loss is compared: when it is still over 90% of what it was,
-  a lower rate does not cure it. It becomes the link's own loss, up to 15%, and
-  the rate goes back to what it was before the drop.
-  The own loss starts at 0 and follows any lower loss down.
+  other drop, and acknowledgements of large frames count for it too. Three
+  seconds after such a drop, which is also the earliest for the next one, the
+  loss is compared: when it is still over half of what it was, a lower rate does
+  not cure it. It becomes the link's own loss, up to 15%, and the rate goes back
+  to what it was before the drop, or to the ceiling when the picture has become
+  smaller since. The own loss starts at 0 and follows a lower loss down by one
+  percentage point per second: the share is taken over few packets, so it swings.
 - TCP goes back to about ten packets when it rests and doubles that every round
   trip, so on a long link the first large change after a rest arrives in bursts
   with a still picture between them. The host keeps an estimate W of that
@@ -266,12 +270,25 @@ can take it:
   with 50 ms for an unknown base delay. The frame rate and the picture's size
   still follow the rate itself. None of this applies over datagrams.
 - When the bitrate is too low for the size, the frame rate steps down
-  (60, 30, 20, 15, 10), then the picture (1, 0.75, 0.5). A picture that stands
+  (60, 30, 20, 15, 10), then the picture (1, 0.75, 0.5). Neither happens before
+  the rate was lowered for the first time: a screen with little on it never
+  measures the link, so its low rate says nothing about it. A picture that stands
   still for half a second goes back to full size at once, unless the size
   changed less than a second ago. A viewer whose decoder queue grows gets a lower
   frame rate.
 - A change that is too large for the link (a new page, a switched window) is
-  encoded coarsely, so that it arrives within about a third of a second.
+  encoded coarsely, so that it arrives within about a fifth of a second. The
+  encoder gets a finest quantizer: 20, or with E the changed pixels times 0.175
+  bytes over what the rate carries in 200 ms, 22 + 7 * log2(E) rounded down and
+  at most 42 when E is over 1.
+- In a scroll or a video such changes keep coming, and a frame that takes long
+  makes the next one large as well, because the content has moved further than
+  the encoder looks. With M what the rate carries in 80 ms, every new picture
+  that is not a key frame says what quantizer it needed: the one it was given
+  plus 7 * log2(its bytes / M) rounded up. When that is above the quantizer of
+  the rule before, it is held for a second, up to 51, and replaces an earlier
+  one that is still held, which it lowers by at most 1. While one is held, it is
+  the least for every change of which the pixels times 0.175 bytes exceed M.
 - When the picture stops changing for 100 ms, it is encoded again at 10 to 30
   frames a second until that adds nothing: five repeats in a row that count as
   settled. With P the pixels of the encoded picture, a repeat counts when it is

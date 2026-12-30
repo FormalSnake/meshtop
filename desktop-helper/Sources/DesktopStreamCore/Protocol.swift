@@ -172,6 +172,8 @@ public struct DisplayInfo: Codable, Equatable {
 public struct Hello: Codable {
   public var version: Int
   public var displays: [DisplayInfo]
+  /// The loss byte of an acknowledgement is understood.
+  public var lossReports = true
   public init(version: Int, displays: [DisplayInfo]) {
     self.version = version
     self.displays = displays

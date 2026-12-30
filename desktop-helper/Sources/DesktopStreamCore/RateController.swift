@@ -25,6 +25,7 @@ public struct RateController {
   /// Bits per pixel per frame below which moving desktop content turns to mush.
   static let motionBitsPerPixel = 0.022
   static let largeFrameBytes = 24_000
+  static let motionFrameTime = 0.08
   /// With no more than this in flight, a frame's delay is the link's own to within an eighth of
   /// what a large frame takes.
   static let probeBytes = largeFrameBytes / 8
@@ -60,6 +61,7 @@ public struct RateController {
   private var slowStart = true
   /// The share of packets the link loses at any rate.
   private var ownLoss = 0.0
+  private var lastLossAt = 0.0
   /// The last decrease for loss, and the loss and the bitrate it started from.
   private var lossCut: (at: Double, loss: Double, bitrate: Int)?
   /// What the last large frame's transfer measured, in bits per second.
@@ -74,6 +76,8 @@ public struct RateController {
   private var lastScaleChange = -Double.infinity
   private var busyAcks = 0
   private var calmSince: Double?
+  /// The finest quantizer that keeps the frames of a scroll or a video small enough, and until when.
+  private var motion = (qp: 0, until: -Double.infinity)
 
   public init(pixels: Int, maxFps: Int = 60) {
     self.pixels = max(1, pixels)
@@ -119,6 +123,8 @@ public struct RateController {
     probes.removeAll { now - $0.at > 10 }
     let freshRoundTrip = probes.map(\.delay).min()
     roundTrip = freshRoundTrip ?? roundTrip
+    let excessLoss = noteLoss(loss ?? 0, now: now)
+    var ordinary = true
     if bytes >= RateController.largeFrameBytes {
       // A large frame's delay is mostly its own transfer time, which measures the link rather
       // than a queue: it sets the rate and is left out of the congestion signal.
@@ -133,7 +139,7 @@ public struct RateController {
       // Without a recent round trip the rate is only raised on what is certain, and only lowered
       // on what the last known one does not explain. More than TCP sends at once takes several.
       let atLeast = linkRate(roundTrip: freshRoundTrip ?? 0)
-      if atLeast * 0.7 > Double(bitrate) {
+      if atLeast * 0.7 > Double(bitrate), excessLoss < 0.05 {
         // Over datagrams the acknowledgement is a forecast, which misses the queue the frame itself
         // makes.
         let most = datagrams ? Double(bitrate) * 1.25 : .infinity
@@ -149,21 +155,23 @@ public struct RateController {
         if likely * 0.9 < Double(bitrate) { lower(to: likely * 0.9, now: now) }
       }
       // On a fast link this is an ordinary frame, whose delay says as much as any other.
-      if transfer > 0.05 { return }
+      ordinary = transfer <= 0.05
     }
-    delaySamples.append((now, delay))
-    delaySamples.removeAll { now - $0.at > 10 }
-    baseDelay = delaySamples.map(\.delay).min()
-    let smoothed = smoothedDelay.map { $0 * 0.75 + delay * 0.25 } ?? delay
-    smoothedDelay = smoothed
-    let queueing = smoothed - (baseDelay ?? smoothed)
-    let excessLoss = noteLoss(loss ?? 0, now: now)
+    if ordinary {
+      delaySamples.append((now, delay))
+      delaySamples.removeAll { now - $0.at > 10 }
+      baseDelay = delaySamples.map(\.delay).min()
+      smoothedDelay = smoothedDelay.map { $0 * 0.75 + delay * 0.25 } ?? delay
+    }
+    let queueing = (smoothedDelay ?? 0) - (baseDelay ?? 0)
     if let loss, excessLoss > 0.1 {
       // A buffer too short to show as delay: what the link does not carry is dropped.
       let through = rate(acked, now: now, window: 1) * (1 - loss)
       guard now - lastDecrease > 1, lossCut == nil, through < Double(bitrate) else { return }
       lossCut = (now, loss, bitrate)
       lower(to: max(through, Double(bitrate) * 0.5), now: now)
+    } else if !ordinary {
+      return
     } else if queueing > 0.1 {
       decrease(now: now)
     } else if queueing < 0.03, excessLoss < 0.05, now - lastDecrease > 1, now - lastIncrease >= 0.25,
@@ -201,14 +209,34 @@ public struct RateController {
   /// Finer than this costs bits that text on a screen does not show.
   public static let finestQp = 20
 
-  /// The finest quantizer for a picture in which this many pixels are new, so that it arrives
-  /// within about a third of a second. The repeats that follow bring the detail.
-  public func finestQp(changedPixels: Int) -> Int {
-    // Measured on pages of text: 0.175 bytes per pixel at 22, half of that for every 7 more.
-    let excess = Double(changedPixels) * 0.175 / (Double(available) / 8 * 0.35)
-    guard excess > 1 else { return RateController.finestQp }
-    return min(42, 22 + Int(7 * log2(excess)))
+  /// The finest quantizer for a picture in which this many pixels are new. One such change arrives
+  /// within about a fifth of a second, and the repeats that follow bring the detail. While they keep
+  /// coming it is as coarse as the last ones turned out to need.
+  public func finestQp(changedPixels: Int, now: Double) -> Int {
+    let once = finestQp(once: changedPixels)
+    let large = RateController.pageBytes(changedPixels) > motionBytes
+    return large && now < motion.until ? max(once, motion.qp) : once
   }
+
+  /// Call for every new picture that is not a key frame. One that takes too long in the middle of a
+  /// scroll makes the next one as large: by then the content has moved further than the encoder looks.
+  public mutating func pictureEncoded(bytes: Int, changedPixels: Int, finestQp: Int, now: Double) {
+    let needed = finestQp + Int((7 * log2(Double(max(1, bytes)) / motionBytes)).rounded(.up))
+    guard needed > self.finestQp(once: changedPixels) else { return }
+    let held = now < motion.until ? motion.qp : 0
+    motion = (min(51, max(needed, held - 1)), now + 1)
+  }
+
+  private func finestQp(once changedPixels: Int) -> Int {
+    let excess = RateController.pageBytes(changedPixels) / (Double(available) / 8 * 0.2)
+    return excess > 1 ? min(42, 22 + Int(7 * log2(excess))) : RateController.finestQp
+  }
+
+  /// Measured on pages of text at a quantizer of 22; every 7 more halve it.
+  private static func pageBytes(_ pixels: Int) -> Double { Double(pixels) * 0.175 }
+
+  /// What a frame may take while the picture keeps moving.
+  private var motionBytes: Double { Double(available) / 8 * RateController.motionFrameTime }
 
   /// `still`: nothing on the screen has changed for a moment. Scaling down only buys motion, so a
   /// still picture goes back to full size, however slow the link.
@@ -242,7 +270,9 @@ public struct RateController {
   }
 
   private func framesPerSecond(at scale: Double) -> Double {
-    Double(bitrate) / (Double(pixels) * scale * scale * RateController.motionBitsPerPixel)
+    // A screen with little on it never measures the link, so its low rate is no limit.
+    if slowStart { return .infinity }
+    return Double(bitrate) / (Double(pixels) * scale * scale * RateController.motionBitsPerPixel)
   }
 
   private mutating func decrease(now: Double) {
@@ -262,15 +292,17 @@ public struct RateController {
 
   /// Returns the loss beyond the link's own: what a lower rate did not cure is not a full buffer.
   private mutating func noteLoss(_ loss: Double, now: Double) -> Double {
-    // The loss is reported over two seconds, so an earlier look still holds the higher rate.
+    // The loss is reported over two seconds, so an earlier look still holds the higher rate. Few
+    // packets make a rough share, and a cut comes at a peak of it: a full buffer loses far less.
     if let cut = lossCut, now - cut.at > 3 {
-      if loss > cut.loss * 0.9 {
+      if loss > cut.loss * 0.5 {
         ownLoss = min(0.15, loss)
-        bitrate = max(bitrate, cut.bitrate)
+        bitrate = min(ceiling, max(bitrate, cut.bitrate))
       }
       lossCut = nil
     }
-    ownLoss = min(ownLoss, loss)
+    ownLoss = min(ownLoss, max(loss, ownLoss - (now - lastLossAt) * 0.01))
+    lastLossAt = now
     return loss - ownLoss
   }
 

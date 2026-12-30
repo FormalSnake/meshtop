@@ -392,13 +392,15 @@ final class Session {
     lastEncodeAt = now
     encoding += 1
     var changed = 0
+    var finest = RateController.finestQp
     if refine {
-      encoder.coarsen(to: RateController.finestQp)
+      encoder.coarsen(to: finest)
     } else {
       // Also for a key frame of a still screen, which arrives as coarse as any other large change.
       refiner.pictureChanged()
       changed = key ? encoder.width * encoder.height : changedPixels
-      encoder.coarsen(to: controller.finestQp(changedPixels: changed))
+      finest = controller.finestQp(changedPixels: changed, now: now)
+      encoder.coarsen(to: finest)
       changedPixels = 0
     }
     if key {
@@ -407,7 +409,7 @@ final class Session {
       refining = true
       encoder.update(bitrate: Refiner.bitrate, fps: refineFps)
     }
-    encoder.encode(buffer, micros: micros, key: key) { [weak self, weak encoder, changed] result in
+    encoder.encode(buffer, micros: micros, key: key) { [weak self, weak encoder, changed, finest] result in
       self?.queue.async {
         guard let self else { return }
         self.encoding -= 1
@@ -436,7 +438,12 @@ final class Session {
         let payload = header.encoded() + frame.data
         self.controller.frameSent(sequence: number, bytes: payload.count, now: self.now())
         self.send(encodeFrame(.video, payload))
-        if refine { self.refiner.repeated(bytes: frame.data.count) }
+        if refine {
+          self.refiner.repeated(bytes: frame.data.count)
+        } else if !frame.key {
+          self.controller.pictureEncoded(
+            bytes: payload.count, changedPixels: changed, finestQp: finest, now: self.now())
+        }
         self.tryEncode()
       }
     }

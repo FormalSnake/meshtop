@@ -340,21 +340,90 @@ final class RateControllerTests: XCTestCase {
     XCTAssertGreaterThan(controller.bitrate, 5_000_000)
   }
 
+  func testTheSwingsOfALossTakenOverFewPacketsDoNotLowerTheRate() {
+    var controller = RateController(pixels: 1_600_000)
+    // Half of the rate in use, so it does not grow.
+    func send(from: Int, to: Int, loss: Double) {
+      for frame in from..<to {
+        let now = Double(frame) / 60
+        controller.frameSent(sequence: UInt32(frame), bytes: 1_500, now: now)
+        controller.acknowledged(sequence: UInt32(frame), decodeQueue: 0, loss: loss, now: now + 0.01)
+      }
+    }
+    send(from: 0, to: 120, loss: 0.16)
+    XCTAssertLessThan(controller.bitrate, 1_500_000)
+    send(from: 120, to: 360, loss: 0.1)
+    XCTAssertEqual(controller.bitrate, 1_500_000)
+    send(from: 360, to: 370, loss: 0.04)
+    send(from: 370, to: 490, loss: 0.15)
+    XCTAssertEqual(controller.bitrate, 1_500_000)
+  }
+
+  func testLossAlsoCountsWhenEveryFrameIsLarge() {
+    var controller = RateController(pixels: 1_600_000)
+    for frame in 0..<30 {
+      let now = Double(frame) / 10
+      controller.frameSent(sequence: UInt32(frame), bytes: 25_000, now: now)
+      controller.acknowledged(sequence: UInt32(frame), decodeQueue: 0, loss: 0.25, now: now + 0.06)
+      XCTAssertLessThanOrEqual(controller.bitrate, 1_500_000)
+    }
+    XCTAssertLessThan(controller.bitrate, 1_500_000)
+  }
+
+  func testTheRateBeforeALossStaysUnderTheCeilingOfASmallerPicture() {
+    var controller = RateController(pixels: 1_600_000)
+    controller.frameSent(sequence: 0, bytes: 400_000, now: 0)
+    controller.acknowledged(sequence: 0, decodeQueue: 0, now: 0.01)
+    XCTAssertGreaterThan(controller.bitrate, 10_000_000)
+    for frame in 1..<360 {
+      let now = Double(frame) / 60
+      if frame == 120 { controller.resize(pixels: 300_000) }
+      controller.frameSent(sequence: UInt32(frame), bytes: 4_000, now: now)
+      controller.acknowledged(sequence: UInt32(frame), decodeQueue: 0, loss: 0.14, now: now + 0.01)
+      if frame >= 120 { XCTAssertLessThanOrEqual(controller.bitrate, controller.ceiling) }
+    }
+  }
+
+  func testFramesOfAScrollGetCoarserAndASinglePageDoesNot() {
+    var controller = RateController(pixels: 1_600_000)
+    let page = 1_600_000
+    // What a page of text costs at a quantizer.
+    func size(_ qp: Int) -> Int { Int(280_000 * pow(0.5, Double(qp - 22) / 7)) }
+    let once = controller.finestQp(changedPixels: page, now: 0)
+    controller.pictureEncoded(bytes: size(once), changedPixels: page, finestQp: once, now: 0)
+    let next = controller.finestQp(changedPixels: page, now: 0.1)
+    XCTAssertLessThanOrEqual(Double(size(next)), Double(controller.bitrate) / 8 * 0.1)
+    XCTAssertEqual(controller.finestQp(changedPixels: 20_000, now: 0.1), RateController.finestQp)
+    // The encoder finds the page back where it moved to, and the text can be finer again.
+    for frame in 0..<120 {
+      let now = 0.2 + Double(frame) / 60
+      let qp = controller.finestQp(changedPixels: page, now: now)
+      controller.pictureEncoded(bytes: 1_000, changedPixels: page, finestQp: qp, now: now)
+    }
+    XCTAssertEqual(controller.finestQp(changedPixels: page, now: 2.2), once)
+  }
+
   func testOnlyAChangeTooLargeForTheLinkIsSentCoarse() {
     var controller = RateController(pixels: 1_600_000)
-    XCTAssertEqual(controller.finestQp(changedPixels: 20_000), RateController.finestQp)
-    XCTAssertGreaterThan(controller.finestQp(changedPixels: 1_600_000), 30)
+    XCTAssertEqual(controller.finestQp(changedPixels: 20_000, now: 0), RateController.finestQp)
+    XCTAssertGreaterThan(controller.finestQp(changedPixels: 1_600_000, now: 0), 30)
     controller.frameSent(sequence: 0, bytes: 200_000, now: 0)
     controller.acknowledged(sequence: 0, decodeQueue: 0, now: 0.01)
-    XCTAssertEqual(controller.finestQp(changedPixels: 1_600_000), RateController.finestQp)
+    XCTAssertEqual(controller.finestQp(changedPixels: 1_600_000, now: 0), RateController.finestQp)
   }
 
   func testAStillPictureGoesBackToFullSize() {
     var controller = RateController(pixels: 6_400_000)
     var now = 0.0
-    while now < 5 { _ = controller.plan(now: now); now += 0.05 }
+    while now < 3 { _ = controller.plan(now: now); now += 0.05 }
+    XCTAssertEqual(controller.plan(now: now).scale, 1)
+    XCTAssertEqual(controller.plan(now: now).fps, 60)
+    // Only a link that turned out to be slow gets a smaller picture.
+    controller.frameSent(sequence: 0, bytes: 60_000, now: now)
+    controller.acknowledged(sequence: 0, decodeQueue: 0, now: now + 0.8)
+    while now < 8 { _ = controller.plan(now: now); now += 0.05 }
     XCTAssertLessThan(controller.plan(now: now).scale, 1)
-    while now < 7 { _ = controller.plan(now: now, still: true); now += 0.05 }
+    while now < 10 { _ = controller.plan(now: now, still: true); now += 0.05 }
     XCTAssertEqual(controller.plan(now: now, still: true).scale, 1)
   }
 
