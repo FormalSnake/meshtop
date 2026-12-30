@@ -252,6 +252,14 @@ public struct Configure: Codable, Equatable {
   /// A display mode to switch the host to while this session lasts.
   public var mode: Mode?
   public var viewOnly: Bool
+  /// The codecs the viewer decodes, best first; missing means H.264 only.
+  public var codecs: [String]?
+
+  /// Names this host does not know are skipped, and H.264 is always the last resort.
+  public var codecChoices: [VideoCodec] {
+    let known = (codecs ?? []).compactMap(VideoCodec.init(rawValue:))
+    return known.contains(.h264) ? known : known + [.h264]
+  }
 
   public var scaleFactor: Double {
     guard let factor = Double(scale), factor.isFinite else { return 1 }

@@ -25,20 +25,26 @@ public struct RateController {
   static let motionBitsPerPixel = 0.022
   static let largeFrameBytes = 24_000
 
-  public var ceiling: Int { min(25_000_000, max(2_000_000, Int(Double(pixels) * 60 * 0.07))) }
+  public var ceiling: Int { min(40_000_000, max(2_000_000, Int(Double(pixels) * 60 * 0.12))) }
   public private(set) var bitrate: Int
   public private(set) var baseDelay: Double?
 
   private var pixels: Int
   private let maxFps: Int
   private var fpsCap: Int
-  private var inflight: [(sequence: UInt32, bytes: Int, sentAt: Double)] = []
+  /// `ahead`: bytes in flight once the frame was sent, itself included.
+  private var inflight: [(sequence: UInt32, bytes: Int, ahead: Int, sentAt: Double)] = []
   private var inflightBytes = 0
   private var delaySamples: [(at: Double, delay: Double)] = []
   private var smoothedDelay: Double?
   private var acked: [(at: Double, bytes: Int)] = []
   private var sent: [(at: Double, bytes: Int)] = []
   private var slowStart = true
+  /// What the last large frame's transfer measured, in bits per second.
+  private var measured: (at: Double, rate: Double)?
+  private var lastAckAt = -Double.infinity
+  /// What the link last proved to carry: growth is quick below it and careful above.
+  private var knee = Double.infinity
   private var lastDecrease = -Double.infinity
   private var lastIncrease = -Double.infinity
   private var scale = 1.0
@@ -62,8 +68,8 @@ public struct RateController {
   public var inflightFrames: Int { inflight.count }
 
   public mutating func frameSent(sequence: UInt32, bytes: Int, now: Double) {
-    inflight.append((sequence, bytes, now))
     inflightBytes += bytes
+    inflight.append((sequence, bytes, inflightBytes, now))
     sent.append((now, bytes))
     trim(&sent, now: now, window: 1)
   }
@@ -71,31 +77,48 @@ public struct RateController {
   public mutating func acknowledged(sequence: UInt32, decodeQueue: Int, now: Double) {
     var delay: Double?
     var bytes = 0
+    var ahead = 0
+    var sentAt = now
+    let previousAck = lastAckAt
+    lastAckAt = now
     while let first = inflight.first, first.sequence <= sequence {
       inflight.removeFirst()
       inflightBytes -= first.bytes
       acked.append((now, first.bytes))
       if first.sequence == sequence {
         delay = now - first.sentAt
+        sentAt = first.sentAt
         bytes = first.bytes
+        ahead = first.ahead
       }
     }
     trim(&acked, now: now, window: 1)
     noteDecodeQueue(decodeQueue, now: now)
     guard let delay else { return }
 
-    delaySamples.append((now, delay))
-    delaySamples.removeAll { now - $0.at > 10 }
-    baseDelay = delaySamples.map(\.delay).min()
     if bytes >= RateController.largeFrameBytes {
       // A large frame's delay is mostly its own transfer time, which measures the link rather
-      // than a queue: it lifts the starting rate and is left out of the congestion signal.
-      if slowStart {
-        let estimate = Double(bytes * 8) / max(delay, 0.004)
-        bitrate = min(ceiling, max(bitrate, Int(estimate * 0.7)))
+      // than a queue: it sets the rate and is left out of the congestion signal.
+      // Frames before it had to drain first, so its own transfer starts at their acknowledgement.
+      // Acknowledgements can arrive in a bunch, which makes that look instant: everything that was
+      // in flight also had to fit in the time since the frame was sent.
+      let sinceSent = now - sentAt - (baseDelay ?? 0)
+      let alone = max(min(sinceSent, now - previousAck), 0.004)
+      let rate = min(Double(bytes) / alone, Double(ahead) / max(sinceSent, 0.004)) * 8
+      let transfer = Double(bytes * 8) / rate
+      if rate * 0.7 > Double(bitrate) {
+        bitrate = min(ceiling, Int(rate * 0.7))
+      } else if transfer > 0.15 {
+        // Shorter ones are mostly jitter.
+        measured = (now, rate)
+        if rate * 0.9 < Double(bitrate) { lower(to: rate * 0.9, now: now) }
       }
       return
     }
+    // Only small frames: a large one's own transfer would pass for the link's base delay.
+    delaySamples.append((now, delay))
+    delaySamples.removeAll { now - $0.at > 10 }
+    baseDelay = delaySamples.map(\.delay).min()
     let smoothed = smoothedDelay.map { $0 * 0.75 + delay * 0.25 } ?? delay
     smoothedDelay = smoothed
     let queueing = smoothed - (baseDelay ?? smoothed)
@@ -104,7 +127,8 @@ public struct RateController {
     } else if queueing < 0.03, now - lastDecrease > 1, now - lastIncrease >= 0.25,
       rate(sent, now: now, window: 0.5) >= Double(bitrate) * 0.5
     {
-      bitrate = min(ceiling, slowStart ? Int(Double(bitrate) * 1.25) : Int(Double(bitrate) * 1.05) + 20_000)
+      let quick = slowStart || Double(bitrate) < knee * 0.85
+      bitrate = min(ceiling, quick ? Int(Double(bitrate) * 1.25) : Int(Double(bitrate) * 1.05) + 20_000)
       lastIncrease = now
     }
   }
@@ -112,7 +136,9 @@ public struct RateController {
   /// Call a few times a second: catches a link that stopped acknowledging altogether.
   public mutating func tick(now: Double) {
     guard let oldest = inflight.first else { return }
-    if now - oldest.sentAt > (baseDelay ?? 0.05) + 0.5 { decrease(now: now) }
+    // A key frame takes its time on a slow link; only what the rate does not explain is a stall.
+    let expected = Double(inflightBytes * 8) / Double(bitrate)
+    if now - oldest.sentAt > (baseDelay ?? 0.05) + 0.5 + expected { decrease(now: now) }
   }
 
   /// False while the viewer has not caught up: the next frame is skipped, not queued.
@@ -124,14 +150,28 @@ public struct RateController {
     return inflightBytes < budget
   }
 
-  public mutating func plan(now: Double) -> Plan {
-    let wanted = RateController.scales.first { framesPerSecond(at: $0) >= 20 } ?? 0.5
+  /// Finer than this costs bits that text on a screen does not show.
+  public static let finestQp = 20
+
+  /// The finest quantizer for a picture in which this many pixels are new, so that it arrives
+  /// within about a third of a second. The repeats that follow bring the detail.
+  public func finestQp(changedPixels: Int) -> Int {
+    // Measured on pages of text: 0.175 bytes per pixel at 22, half of that for every 7 more.
+    let excess = Double(changedPixels) * 0.175 / (Double(bitrate) / 8 * 0.35)
+    guard excess > 1 else { return RateController.finestQp }
+    return min(42, 22 + Int(7 * log2(excess)))
+  }
+
+  /// `still`: nothing on the screen has changed for a moment. Scaling down only buys motion, so a
+  /// still picture goes back to full size, however slow the link.
+  public mutating func plan(now: Double, still: Bool = false) -> Plan {
+    let wanted = still ? 1 : RateController.scales.first { framesPerSecond(at: $0) >= 20 } ?? 0.5
     if wanted == scale {
       scaleCandidate = nil
     } else if scaleCandidate?.scale != wanted {
       scaleCandidate = (wanted, now)
     } else if let candidate = scaleCandidate,
-      now - candidate.since >= (wanted < scale ? 2 : 5), now - lastScaleChange >= 4
+      now - candidate.since >= (still ? 0.5 : wanted < scale ? 2 : 5), now - lastScaleChange >= (still ? 1 : 4)
     {
       scale = wanted
       scaleCandidate = nil
@@ -149,10 +189,18 @@ public struct RateController {
   private mutating func decrease(now: Double) {
     guard now - lastDecrease > max(0.3, 2 * (smoothedDelay ?? 0.15)) else { return }
     var next = Double(bitrate) * 0.75
-    // What got through while the link was the limit is the link's rate.
-    if rate(sent, now: now, window: 1) >= Double(bitrate) * 0.5 {
-      next = min(next, rate(acked, now: now, window: 1) * 0.9)
+    if let measured, now - measured.at < 3 {
+      next = min(next, measured.rate * 0.9)
+    } else if rate(sent, now: now, window: 1) >= Double(bitrate) * 0.5 {
+      // What got through while the link was the limit is the link's rate. With a large frame
+      // still on its way nothing got through yet, which says nothing.
+      next = min(next, max(Double(bitrate) * 0.5, rate(acked, now: now, window: 1) * 0.9))
     }
+    lower(to: next, now: now)
+  }
+
+  private mutating func lower(to next: Double, now: Double) {
+    knee = next / 0.9
     bitrate = max(RateController.floor, Int(next))
     slowStart = false
     lastDecrease = now

@@ -57,17 +57,20 @@ final class Session {
   private var source: FrameSource?
   private var sourceLayout: String?
   private var encoder: Encoder?
+  private var videoCodec = VideoCodec.h264
+  private var failedCodecs = Set<VideoCodec>()
   private var codec: String?
   private var announced: StreamConfig?
   private var forceKey = true
   private var pending: (buffer: CVPixelBuffer, micros: UInt64)?
   private var lastBuffer: CVPixelBuffer?
   private var lastCaptureAt = 0.0
+  private var changedPixels = 0
   private var lastEncodeAt = 0.0
   private var encoding = 0
-  private var refinesLeft = 0
   private var refining = false
-  private var lastRefineBytes = Int.max
+  private var refiner = Refiner(pixels: 1)
+  private var refineFps: Int { min(30, max(10, plan.fps / 2)) }
   private var sequence: UInt32 = 0
   private var inputAllowed = false
   private var pendingCopy: (change: Int, deadline: Double)?
@@ -193,6 +196,7 @@ final class Session {
 
   private func apply(_ next: Configure) {
     request = next
+    videoCodec = next.codecChoices.first { !failedCodecs.contains($0) } ?? .h264
     if next.viewOnly {
       pendingCopy = nil
       injector.releaseAll()
@@ -203,7 +207,6 @@ final class Session {
     reconcile()
   }
 
-  private static let refineFps = 10
   private static func even(_ value: Double) -> Int { max(2, Int(value / 2) * 2) }
 
   /// Brings the display, its mode, the capture and the encoder in line with what was asked.
@@ -236,8 +239,8 @@ final class Session {
         1, Double(max(1, request.viewport.width)) / pixelWidth, Double(max(1, request.viewport.height)) / pixelHeight)
     default: factor = request.scaleFactor
     }
-    // Hardware H.264 stops at 4096 by 2304.
-    factor = min(factor, 4096 / pixelWidth, 2304 / pixelHeight)
+    let limit = videoCodec.limit
+    factor = min(factor, limit.width / pixelWidth, limit.height / pixelHeight)
     let size = (width: Session.even(pixelWidth * factor), height: Session.even(pixelHeight * factor))
     if size != base {
       base = size
@@ -254,15 +257,21 @@ final class Session {
     let height = Session.even(Double(base.height) * plan.scale)
     let resized = encoder?.width != width || encoder?.height != height
     let replaced = source == nil || sourceLayout != target.layout
-    if resized || replaced {
-      guard let next = Encoder(width: width, height: height, fps: plan.fps, bitrate: plan.bitrate) else {
-        return refuse("encoder")
+    if resized || replaced || encoder?.codec != videoCodec {
+      guard let next = Encoder(codec: videoCodec, width: width, height: height, fps: plan.fps, bitrate: plan.bitrate)
+      else {
+        guard videoCodec != .h264 else { return refuse("encoder") }
+        failedCodecs.insert(videoCodec)
+        videoCodec = .h264
+        return reconcile()
       }
       encoder = next
       codec = nil
+      refiner = Refiner(pixels: width * height)
       refining = false
       forceKey = true
-      pending = nil
+      // A still screen delivers nothing new for a change of codec alone.
+      pending = resized || replaced ? nil : pending ?? lastBuffer.map { ($0, hostMicros()) }
       lastBuffer = nil
     }
     if replaced {
@@ -281,10 +290,10 @@ final class Session {
                 x: ($0.bounds.minX - bounds.minX) / bounds.width, y: ($0.bounds.minY - bounds.minY) / bounds.height,
                 width: $0.bounds.width / bounds.width, height: $0.bounds.height / bounds.height))
           }, make: one)
-      next.onFrame = { [weak self, weak next] buffer, micros in
+      next.onFrame = { [weak self, weak next] buffer, micros, changed in
         self?.queue.async {
           guard let self, let next, self.source === next else { return }
-          self.captured(buffer, micros)
+          self.captured(buffer, micros, changed)
         }
       }
       next.onStop = { [weak self, weak next] failure in
@@ -344,14 +353,14 @@ final class Session {
     send(encodeJSON(.config, next))
   }
 
-  private func captured(_ buffer: CVPixelBuffer, _ micros: UInt64) {
+  private func captured(_ buffer: CVPixelBuffer, _ micros: UInt64, _ changed: Int) {
     guard !closed, let encoder, CVPixelBufferGetWidth(buffer) == encoder.width,
       CVPixelBufferGetHeight(buffer) == encoder.height
     else { return }
     // Only the newest picture waits: one that arrives while the link is busy replaces it.
     pending = (buffer, micros)
+    changedPixels = min(encoder.width * encoder.height, changedPixels + changed)
     lastCaptureAt = now()
-    refinesLeft = 10
     tryEncode()
   }
 
@@ -377,6 +386,14 @@ final class Session {
     let inputSequence = inputs.last { $0.micros <= micros }?.sequence ?? 0
     lastEncodeAt = now
     encoding += 1
+    if refine {
+      encoder.coarsen(to: RateController.finestQp)
+    } else {
+      // Also for a key frame of a still screen, which arrives as coarse as any other large change.
+      refiner.pictureChanged()
+      encoder.coarsen(to: controller.finestQp(changedPixels: key ? encoder.width * encoder.height : changedPixels))
+      changedPixels = 0
+    }
     encoder.encode(buffer, micros: micros, key: key) { [weak self, weak encoder] frame in
       self?.queue.async {
         guard let self else { return }
@@ -384,6 +401,8 @@ final class Session {
         guard !self.closed, let encoder, encoder === self.encoder else { return }
         guard let frame else {
           if key { self.forceKey = true }
+          // A dropped picture is tried again unless a newer one is waiting.
+          if !refine, self.pending == nil { self.pending = (buffer, micros) }
           return
         }
         if frame.key, let codec = frame.codec {
@@ -399,13 +418,7 @@ final class Session {
         let payload = header.encoded() + frame.data
         self.controller.frameSent(sequence: number, bytes: payload.count, now: self.now())
         self.send(encodeFrame(.video, payload))
-        if refine {
-          // Repeats that stop shrinking have nothing left to sharpen.
-          if Double(frame.data.count) > Double(self.lastRefineBytes) * 0.93 { self.refinesLeft = 0 }
-          self.lastRefineBytes = frame.data.count
-        } else {
-          self.lastRefineBytes = Int.max
-        }
+        if refine { self.refiner.repeated(bytes: frame.data.count) }
         self.tryEncode()
       }
     }
@@ -426,11 +439,11 @@ final class Session {
       }
     }
     controller.tick(now: now)
-    let next = controller.plan(now: now)
+    let next = controller.plan(now: now, still: now - lastCaptureAt > 0.5)
     if next != plan {
       let rescaled = next.scale != plan.scale
       plan = next
-      encoder?.update(bitrate: next.bitrate, fps: refining ? Session.refineFps : next.fps)
+      if !refining { encoder?.update(bitrate: next.bitrate, fps: next.fps) }
       if rescaled { applyGeometry() }
     }
     let stats = Stats(bitrate: plan.bitrate, fps: plan.fps, scale: plan.scale)
@@ -440,16 +453,14 @@ final class Session {
       send(encodeJSON(.stats, stats))
     }
     tryEncode()
-    // A picture that stopped moving is encoded again a few times: with nothing new to describe,
-    // the encoder spends those frames on detail, so text ends up sharp at any bitrate.
-    if pending == nil, let lastBuffer, refinesLeft > 0, encoding == 0, now - lastCaptureAt > 0.15,
-      now - lastEncodeAt >= 0.1, controller.canSend(now: now)
+    // A picture that stopped moving is encoded again: with nothing new to describe, the encoder
+    // spends those frames on detail, so text ends up sharp at any bitrate.
+    if pending == nil, let lastBuffer, refiner.wantsRepeat, encoding == 0, now - lastCaptureAt > 0.1,
+      now - lastEncodeAt >= 1 / Double(refineFps) - 0.004, controller.canSend(now: now)
     {
-      refinesLeft -= 1
       if !refining {
-        // Fewer, larger frames: the whole rate goes into detail instead of into motion.
         refining = true
-        encoder?.update(bitrate: plan.bitrate, fps: Session.refineFps)
+        encoder?.update(bitrate: Refiner.bitrate, fps: refineFps)
       }
       submit(lastBuffer, micros: hostMicros(), refine: true, now: now)
     }

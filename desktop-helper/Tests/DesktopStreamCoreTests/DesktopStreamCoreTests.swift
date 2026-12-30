@@ -74,11 +74,51 @@ final class ProtocolTests: XCTestCase {
     XCTAssertThrowsError(try other.push(Data([0xff, 0xff, 0xff, 0xff])))
   }
 
+  func testTheViewersCodecsArePickedInItsOrderAndEndAtH264() throws {
+    func choices(_ json: String) throws -> [VideoCodec] {
+      let text = "{\"viewport\":{\"width\":1,\"height\":1},\"scale\":\"fit\",\"viewOnly\":true\(json)}"
+      return try JSONDecoder().decode(Configure.self, from: Data(text.utf8)).codecChoices
+    }
+    XCTAssertEqual(try choices(""), [.h264])
+    XCTAssertEqual(try choices(",\"codecs\":[\"av1\",\"hevc\"]"), [.hevc, .h264])
+    XCTAssertEqual(try choices(",\"codecs\":[\"h264\",\"hevc\"]"), [.h264, .hevc])
+  }
+
+  func testCodecStringsComeFromTheParameterSets() {
+    XCTAssertEqual(VideoCodec.h264.string(parameterSet: [0x67, 0x64, 0x00, 0x28, 0xAC]), "avc1.640028")
+    // Main profile, main tier, level 5; the 3s after two zeros are emulation prevention.
+    let main: [UInt8] = [0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0xB0, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x96, 0xA0]
+    XCTAssertEqual(VideoCodec.hevc.string(parameterSet: main), "hvc1.1.6.L150.B0")
+    XCTAssertNil(VideoCodec.hevc.string(parameterSet: [0x42, 0x01]))
+  }
+
   func testAckReadsSequenceAndQueue() {
     let ack = Ack(Data([0, 0, 1, 2, 9]))
     XCTAssertEqual(ack?.sequence, 258)
     XCTAssertEqual(ack?.decodeQueue, 9)
     XCTAssertNil(Ack(Data([1, 2])))
+  }
+}
+
+final class RefinerTests: XCTestCase {
+  private func repeats(_ sizes: [Int]) -> Int {
+    var refiner = Refiner(pixels: 1_600_000)
+    refiner.pictureChanged()
+    var sent = 0
+    while refiner.wantsRepeat, sent < 1_000 {
+      sent += 1
+      refiner.repeated(bytes: sizes[min(sent, sizes.count) - 1])
+    }
+    return sent
+  }
+
+  func testRepeatsThatGrowOrStallAtTheLinksPaceDoNotEndRefining() {
+    XCTAssertEqual(repeats([430, 4_900, 32_000, 38_000, 48_000, 48_000, 47_000, 5_000, 900]), 11)
+  }
+
+  func testRefiningEndsOnceRepeatsAddNothing() {
+    XCTAssertEqual(repeats([23_000, 6_000, 2_100, 2_000]), 6)
+    XCTAssertLessThan(repeats([12_000]), 100)
   }
 }
 
@@ -121,7 +161,7 @@ final class RateControllerTests: XCTestCase {
     let ack = link.pending[0]
     controller.acknowledged(sequence: ack.sequence, decodeQueue: 0, now: ack.ackAt)
     XCTAssertTrue(controller.canSend(now: ack.ackAt))
-    XCTAssertEqual(controller.baseDelay, ack.ackAt)
+    XCTAssertEqual(controller.inflightFrames, 0)
   }
 
   private func run(bitsPerSecond: Double, roundTrip: Double, seconds: Double, pixels: Int = 1_600 * 1_200)
@@ -164,6 +204,55 @@ final class RateControllerTests: XCTestCase {
     XCTAssertLessThan(result.controller.bitrate, 2_700_000)
     XCTAssertLessThan(result.worstDelay, 0.06 + 0.35)
     XCTAssertGreaterThanOrEqual(result.frames, 15 * 25)
+  }
+
+  func testAKeyFrameOnItsWayDoesNotCollapseTheRate() {
+    let result = run(bitsPerSecond: 1_000_000, roundTrip: 0.06, seconds: 3)
+    XCTAssertGreaterThan(result.controller.bitrate, 600_000)
+    XCTAssertLessThan(result.controller.bitrate, 1_100_000)
+  }
+
+  func testAFarLinkIsNotTakenForASlowOne() {
+    let result = run(bitsPerSecond: 100_000_000, roundTrip: 0.25, seconds: 8)
+    XCTAssertGreaterThan(result.controller.bitrate, 8_000_000)
+  }
+
+  func testLargeFramesAloneDoNotPassForAFastLink() {
+    var controller = RateController(pixels: 5_184_000)
+    var free = 0.0
+    var highest = 0
+    // A 1 Mbit/s link that only ever sees large frames, two at a time.
+    for pair in 0..<20 {
+      let sent = free + 0.1
+      let first = UInt32(pair * 2)
+      controller.frameSent(sequence: first, bytes: 60_000, now: sent)
+      controller.frameSent(sequence: first + 1, bytes: 60_000, now: sent + 0.01)
+      free = sent + 0.96
+      // Every third pair is acknowledged in one go.
+      controller.acknowledged(sequence: first, decodeQueue: 0, now: pair % 3 == 0 ? free + 0.06 : sent + 0.54)
+      controller.acknowledged(sequence: first + 1, decodeQueue: 0, now: free + 0.061)
+      highest = max(highest, controller.bitrate)
+    }
+    XCTAssertLessThan(highest, 1_600_000)
+    XCTAssertGreaterThan(controller.bitrate, 600_000)
+  }
+
+  func testOnlyAChangeTooLargeForTheLinkIsSentCoarse() {
+    var controller = RateController(pixels: 1_600_000)
+    XCTAssertEqual(controller.finestQp(changedPixels: 20_000), RateController.finestQp)
+    XCTAssertGreaterThan(controller.finestQp(changedPixels: 1_600_000), 30)
+    controller.frameSent(sequence: 0, bytes: 200_000, now: 0)
+    controller.acknowledged(sequence: 0, decodeQueue: 0, now: 0.01)
+    XCTAssertEqual(controller.finestQp(changedPixels: 1_600_000), RateController.finestQp)
+  }
+
+  func testAStillPictureGoesBackToFullSize() {
+    var controller = RateController(pixels: 6_400_000)
+    var now = 0.0
+    while now < 5 { _ = controller.plan(now: now); now += 0.05 }
+    XCTAssertLessThan(controller.plan(now: now).scale, 1)
+    while now < 7 { _ = controller.plan(now: now, still: true); now += 0.05 }
+    XCTAssertEqual(controller.plan(now: now, still: true).scale, 1)
   }
 
   func testAFastLinkClimbsToTheCeilingWithinSeconds() {

@@ -64,8 +64,9 @@ enum ConsentPrompt {
 }
 
 protocol FrameSource: AnyObject {
-  /// Called off the session queue with each new picture and the host time it was captured at.
-  var onFrame: ((CVPixelBuffer, UInt64) -> Void)? { get set }
+  /// Called off the session queue with each new picture, the host time it was captured at and how
+  /// many of its pixels changed.
+  var onFrame: ((CVPixelBuffer, UInt64, Int) -> Void)? { get set }
   var onStop: ((CaptureFailure) -> Void)? { get set }
   /// `completion` gets nil once frames will come, or why they will not.
   func start(display: CGDirectDisplayID, width: Int, height: Int, completion: @escaping (CaptureFailure?) -> Void)
@@ -75,7 +76,7 @@ protocol FrameSource: AnyObject {
 
 /// One display through ScreenCaptureKit, scaled to the requested size before it leaves the GPU.
 final class ScreenCapture: NSObject, FrameSource, SCStreamOutput, SCStreamDelegate {
-  var onFrame: ((CVPixelBuffer, UInt64) -> Void)?
+  var onFrame: ((CVPixelBuffer, UInt64, Int) -> Void)?
   var onStop: ((CaptureFailure) -> Void)?
   private var stream: SCStream?
   private let queue = DispatchQueue(label: "meshtop.desktop.capture", qos: .userInteractive)
@@ -184,7 +185,13 @@ final class ScreenCapture: NSObject, FrameSource, SCStreamOutput, SCStreamDelega
       let buffer = sampleBuffer.imageBuffer
     else { return }
     let seconds = CMTimeGetSeconds(sampleBuffer.presentationTimeStamp)
-    onFrame?(buffer, seconds.isFinite ? UInt64(seconds * 1_000_000) : hostMicros())
+    let whole = CVPixelBufferGetWidth(buffer) * CVPixelBufferGetHeight(buffer)
+    let changed = (attachments.first?[.dirtyRects] as? [Any])?.reduce(0.0) { sum, item in
+      guard let rect = CGRect(dictionaryRepresentation: item as! CFDictionary) else { return sum }
+      return sum + Double(rect.width * rect.height)
+    }
+    onFrame?(
+      buffer, seconds.isFinite ? UInt64(seconds * 1_000_000) : hostMicros(), changed.map { Int($0) } ?? whole)
   }
 
   func stream(_ stream: SCStream, didStopWithError error: Error) {
@@ -201,7 +208,7 @@ final class CompositeSource: FrameSource {
     let frame: CGRect
   }
 
-  var onFrame: ((CVPixelBuffer, UInt64) -> Void)?
+  var onFrame: ((CVPixelBuffer, UInt64, Int) -> Void)?
   var onStop: ((CaptureFailure) -> Void)?
   private let parts: [Part]
   private let make: () -> FrameSource
@@ -246,7 +253,9 @@ final class CompositeSource: FrameSource {
       var failed: CaptureFailure?
       self.sources = self.parts.enumerated().map { index, part in
         let source = self.make()
-        source.onFrame = { [weak self] buffer, micros in self?.queue.async { self?.joined(index, buffer, micros) } }
+        source.onFrame = { [weak self] buffer, micros, changed in
+          self?.queue.async { self?.joined(index, buffer, micros, changed) }
+        }
         source.onStop = { [weak self] failure in self?.queue.async { self?.onStop?(failure) } }
         source.start(display: part.display, width: self.rects[index].width, height: self.rects[index].height) {
           problem in
@@ -281,7 +290,7 @@ final class CompositeSource: FrameSource {
     }
   }
 
-  private func joined(_ index: Int, _ buffer: CVPixelBuffer, _ micros: UInt64) {
+  private func joined(_ index: Int, _ buffer: CVPixelBuffer, _ micros: UInt64, _ changed: Int) {
     guard index < latest.count, CVPixelBufferGetWidth(buffer) == rects[index].width,
       CVPixelBufferGetHeight(buffer) == rects[index].height
     else { return }
@@ -289,18 +298,18 @@ final class CompositeSource: FrameSource {
     // The first picture waits a moment for every display: a key frame with one of them still
     // black is paid for again when that display arrives.
     if !composed, latest.contains(where: { $0 == nil }), hostMicros() - laidOutAt < 500_000 { return }
-    compose(like: buffer, micros)
+    compose(like: buffer, micros, changed: composed ? changed : size.width * size.height)
   }
 
   /// A display that never delivers must not hold back the ones that did and then went still.
   private func composeLate() {
     queue.asyncAfter(deadline: .now() + 0.55) { [weak self] in
       guard let self, !self.composed, let any = self.latest.compactMap({ $0 }).first else { return }
-      self.compose(like: any, hostMicros())
+      self.compose(like: any, hostMicros(), changed: self.size.width * self.size.height)
     }
   }
 
-  private func compose(like buffer: CVPixelBuffer, _ micros: UInt64) {
+  private func compose(like buffer: CVPixelBuffer, _ micros: UInt64, changed: Int) {
     composed = true
     if pool == nil {
       let attributes: [CFString: Any] = [
@@ -344,14 +353,14 @@ final class CompositeSource: FrameSource {
       }
     }
     CVPixelBufferUnlockBaseAddress(whole, [])
-    onFrame?(whole, micros)
+    onFrame?(whole, micros, changed)
   }
 }
 
 /// A drawn desktop for measuring the pipeline on a machine that may not record its screen: a
 /// text window that moves for four seconds, then rests for three.
 final class SyntheticSource: FrameSource {
-  var onFrame: ((CVPixelBuffer, UInt64) -> Void)?
+  var onFrame: ((CVPixelBuffer, UInt64, Int) -> Void)?
   var onStop: ((CaptureFailure) -> Void)?
   private let queue = DispatchQueue(label: "meshtop.desktop.synthetic")
   private var timer: DispatchSourceTimer?
@@ -474,6 +483,6 @@ final class SyntheticSource: FrameSource {
       context.draw(window, in: CGRect(x: offset.x, y: offset.y, width: CGFloat(window.width), height: CGFloat(window.height)))
     }
     CVPixelBufferUnlockBaseAddress(buffer, [])
-    onFrame?(buffer, hostMicros())
+    onFrame?(buffer, hostMicros(), window.width * window.height)
   }
 }

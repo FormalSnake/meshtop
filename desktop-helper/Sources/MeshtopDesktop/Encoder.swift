@@ -1,5 +1,6 @@
 import CoreMedia
 import CoreVideo
+import DesktopStreamCore
 import Foundation
 import VideoToolbox
 
@@ -11,27 +12,33 @@ struct EncodedFrame {
   let codec: String?
 }
 
-/// Hardware H.264 tuned for interaction: no reordering, no periodic key frames, one frame in and
+/// Hardware H.264 or H.265 tuned for interaction: no reordering, no periodic key frames, one frame in and
 /// one frame out.
 final class Encoder {
+  let codec: VideoCodec
   let width: Int
   let height: Int
   private let session: VTCompressionSession
+  private var floor = 0
   private static let startCode = Data([0, 0, 0, 1])
 
-  init?(width: Int, height: Int, fps: Int, bitrate: Int) {
+  init?(codec: VideoCodec, width: Int, height: Int, fps: Int, bitrate: Int) {
+    self.codec = codec
     self.width = width
     self.height = height
     let specification = [kVTVideoEncoderSpecification_EnableLowLatencyRateControl: kCFBooleanTrue] as CFDictionary
     var created: VTCompressionSession?
     let status = VTCompressionSessionCreate(
-      allocator: nil, width: Int32(width), height: Int32(height), codecType: kCMVideoCodecType_H264,
+      allocator: nil, width: Int32(width), height: Int32(height),
+      codecType: codec == .hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264,
       encoderSpecification: specification, imageBufferAttributes: nil, compressedDataAllocator: nil,
       outputCallback: nil, refcon: nil, compressionSessionOut: &created)
     guard status == noErr, let created else { return nil }
     session = created
     set(kVTCompressionPropertyKey_RealTime, kCFBooleanTrue)
-    set(kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_AutoLevel)
+    set(
+      kVTCompressionPropertyKey_ProfileLevel,
+      codec == .hevc ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel)
     set(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse)
     // A key frame costs many times a normal one; they are sent only when the viewer asks.
     set(kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: Int32.max))
@@ -53,6 +60,15 @@ final class Encoder {
     set(kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: fps))
   }
 
+  /// The next frames are not encoded finer than `floor`. The encoder has no limit on the size of a
+  /// frame: a new page comes out at full quality, and a slow link shows nothing until all of it is
+  /// through.
+  func coarsen(to floor: Int) {
+    guard floor != self.floor else { return }
+    self.floor = floor
+    set(kVTCompressionPropertyKey_MinAllowedFrameQP, NSNumber(value: floor))
+  }
+
   /// `completion` runs on a VideoToolbox thread, once per frame and in order; nil when the
   /// encoder dropped the frame.
   func encode(_ buffer: CVPixelBuffer, micros: UInt64, key: Bool, completion: @escaping (EncodedFrame?) -> Void) {
@@ -60,38 +76,26 @@ final class Encoder {
     let status = VTCompressionSessionEncodeFrame(
       session, imageBuffer: buffer, presentationTimeStamp: CMTime(value: CMTimeValue(micros), timescale: 1_000_000),
       duration: .invalid, frameProperties: properties, infoFlagsOut: nil
-    ) { status, _, sample in
+    ) { [codec] status, _, sample in
       guard status == noErr, let sample else { return completion(nil) }
-      completion(Encoder.frame(from: sample))
+      completion(Encoder.frame(from: sample, codec: codec))
     }
     if status != noErr { completion(nil) }
   }
 
-  private static func frame(from sample: CMSampleBuffer) -> EncodedFrame? {
+  private static func frame(from sample: CMSampleBuffer, codec: VideoCodec) -> EncodedFrame? {
     guard let block = CMSampleBufferGetDataBuffer(sample) else { return nil }
     let attachments =
       CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[CFString: Any]]
     let key = !((attachments?.first?[kCMSampleAttachmentKey_NotSync] as? Bool) ?? false)
     var out = Data()
-    var codec: String?
+    var name: String?
     if key, let format = CMSampleBufferGetFormatDescription(sample) {
-      var count = 0
-      CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
-        format, parameterSetIndex: 0, parameterSetPointerOut: nil, parameterSetSizeOut: nil,
-        parameterSetCountOut: &count, nalUnitHeaderLengthOut: nil)
-      for index in 0..<count {
-        var pointer: UnsafePointer<UInt8>?
-        var size = 0
-        guard
-          CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
-            format, parameterSetIndex: index, parameterSetPointerOut: &pointer, parameterSetSizeOut: &size,
-            parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil) == noErr, let pointer
-        else { continue }
-        if index == 0, size >= 4 {
-          codec = String(format: "avc1.%02X%02X%02X", pointer[1], pointer[2], pointer[3])
-        }
+      for nal in parameterSets(format, codec: codec) {
+        // H.265 puts its video parameter set (type 32) before the sequence one (33).
+        if name == nil, codec == .h264 || nal[0] >> 1 == 33 { name = codec.string(parameterSet: nal) }
         out.append(startCode)
-        out.append(pointer, count: size)
+        out.append(contentsOf: nal)
       }
     }
     let length = CMBlockBufferGetDataLength(block)
@@ -110,6 +114,19 @@ final class Encoder {
       out.append(bytes[offset + 4..<offset + 4 + size])
       offset += 4 + size
     }
-    return EncodedFrame(data: out, key: key, codec: codec)
+    return EncodedFrame(data: out, key: key, codec: name)
+  }
+
+  private static func parameterSets(_ format: CMFormatDescription, codec: VideoCodec) -> [[UInt8]] {
+    let read = codec == .hevc
+      ? CMVideoFormatDescriptionGetHEVCParameterSetAtIndex : CMVideoFormatDescriptionGetH264ParameterSetAtIndex
+    var count = 0
+    _ = read(format, 0, nil, nil, &count, nil)
+    return (0..<count).compactMap { index in
+      var pointer: UnsafePointer<UInt8>?
+      var size = 0
+      guard read(format, index, &pointer, &size, nil, nil) == noErr, let pointer, size > 0 else { return nil }
+      return Array(UnsafeBufferPointer(start: pointer, count: size))
+    }
   }
 }

@@ -1,8 +1,8 @@
 # meshtop desktop stream
 
-`meshtop desktop stream` sends the screen of the account that runs it as H.264
-video on stdout and takes input on stdin. It is the fast way to open a host's
-desktop: VNC sends the whole framebuffer as it is (a Mac's Screen Sharing
+`meshtop desktop stream` sends the screen of the account that runs it as H.265
+or H.264 video on stdout and takes input on stdin. It is the fast way to open a
+host's desktop: VNC sends the whole framebuffer as it is (a Mac's Screen Sharing
 server tops out near 20 updates a second at 3200 by 2400, at about 150 Mbit/s
 while a window moves), and this sends video scaled to the viewer, at a bitrate
 the link can carry.
@@ -93,7 +93,7 @@ Host to viewer:
 |---|---|---|
 | 1 | hello | `{version, displays}`, first message of a working stream |
 | 2 | config | `{display, width, height, codec, input, fellBack}`, before the first video frame and again whenever one of them changes |
-| 3 | video | 17 byte header, then one H.264 access unit in Annex B |
+| 3 | video | 17 byte header, then one access unit of `config.codec` in Annex B |
 | 4 | stats | `{bitrate, fps, scale}`, what the rate control is aiming at |
 | 5 | unavailable | `{reason, detail?, displays?}`, then the stream ends |
 | 6 | displays | `{displays}`, when a display is added, removed or changes mode |
@@ -104,7 +104,7 @@ Viewer to host:
 
 | type | name | payload |
 |---|---|---|
-| 16 | configure | `{display, viewport: {width, height}, scale, mode, viewOnly}` |
+| 16 | configure | `{display, viewport: {width, height}, scale, mode, viewOnly, codecs?}` |
 | 17 | ack | `u32 sequence`, `u8 decodeQueue`, one per video frame |
 | 18 | input | one input event, below |
 | 19 | keyframe | empty: the viewer lost its decoder state |
@@ -127,10 +127,18 @@ or the helper exits. View-only sessions and missing displays skip the saved mode
 Mode requests coalesce to at most one change per second. `config.input` is false when control
 was asked for and Accessibility is off.
 
+`configure.codecs` lists what the viewer decodes, best first: `"hevc"` and
+`"h264"`. The host takes the first one it can encode, skips names it does not
+know and falls back to H.264, which is also what a viewer without the list
+gets. A viewer that finds out later that it cannot decode a codec sends
+`configure` again without it. H.265 pictures go up to 8192 by 4320, H.264 up
+to 4096 by 2304; a larger one is scaled down to fit.
+
 The video header: `u8 flags` (1 key frame, 2 refinement), `u32 sequence`,
 `u64` capture time in host microseconds, `u32` the `n` of the last input event
-applied before the capture. Key frames carry SPS and PPS. `config.codec` is
-the `avc1.PPCCLL` string for them. There are no periodic key frames: the
+applied before the capture. Key frames carry their parameter sets (VPS too for
+H.265), and `config.codec` is the RFC 6381 string for them: `avc1.PPCCLL` or
+`hvc1.1.6.L150.B0`. No frame is reordered. There are no periodic key frames: the
 transport is reliable, so one is sent at the start, after a resize and on a
 `keyframe` request.
 
@@ -169,17 +177,27 @@ viewer can take it:
   picture waits and replaces any older one: late frames are skipped, not
   queued.
 - Bitrate starts at 1.5 Mbit/s. A large frame's transfer time measures the
-  link and lifts the start. While the queueing delay stays under 30 ms it
-  grows by a quarter per step, and by 5% once it has backed off. Over 100 ms
-  it drops to 75%, or to 90% of what was acknowledged in the last second when
-  that is lower.
+  link: it lifts the start, and lowers the rate when the transfer took over
+  150 ms. While the queueing delay stays under 30 ms the rate grows by a
+  quarter per step, and by 5% near the rate the link last failed to carry.
+  Over 100 ms it drops to 75%, or to 90% of what was acknowledged in the last
+  second when that is lower, but never by more than half.
 - When the bitrate is too low for the size, the frame rate steps down
-  (60, 30, 20, 15, 10), then the picture (1, 0.75, 0.5). A viewer whose decoder
-  queue grows gets a lower frame rate.
-- When the picture stops changing, the last frame is encoded again a few
-  times at ten frames a second. With nothing new to describe the encoder
-  spends them on detail, so text ends up sharp at any bitrate. It stops when a
-  repeat is no smaller than the one before.
+  (60, 30, 20, 15, 10), then the picture (1, 0.75, 0.5). A picture that stands
+  still goes back to full size. A viewer whose decoder queue grows gets a lower
+  frame rate.
+- A change that is too large for the link (a new page, a switched window) is
+  encoded coarsely, so that it arrives within about a third of a second.
+- When the picture stops changing, it is encoded again until that adds
+  nothing: three repeats in a row that are almost empty. A repeat may be larger
+  than the one before.
+
+The repeats run with a bitrate far above the link's and are paced by the
+acknowledgements alone. The low-latency encoder pays for a frame over its
+budget by sending almost empty frames, or none, for as long as the excess
+lasts. Held to the link's rate it does that right after a large change, and a
+stop rule that looks at sizes then leaves blocks of the coarse picture on the
+screen until something redraws them.
 
 `DesktopStreamCore` holds the framing and the controller; `swift test` in
 `desktop-helper/` runs them against a simulated link.
