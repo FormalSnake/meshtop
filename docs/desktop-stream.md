@@ -9,8 +9,8 @@ the link can carry.
 
 It runs over a pipe the caller already trusts, normally `ssh -T host meshtop
 desktop stream`. It opens no TCP port. `meshtop watch` reports hosts that can do
-it in their `stream` field. macOS only for now; elsewhere the command answers
-`unavailable` and the viewer stays on VNC.
+it in their `stream` field. It runs on macOS and on Linux under Dwerg; elsewhere
+the command answers `unavailable` and the viewer stays on VNC.
 
 ## Why the capture is a separate app
 
@@ -80,6 +80,58 @@ and `MESHTOP_PROVISION_PROFILE` set. A self-signed certificate cannot carry it.
 The app is found beside the `meshtop` binary, beside its `bin` directory, in
 `~/Applications` or in `/Applications`; `MESHTOP_DESKTOP_HELPER` overrides.
 `desktop-helper/build.sh [dir]` builds and signs it.
+
+## Linux
+
+`crates/desktop` is the Linux side, inside the `meshtop` binary: there is no
+helper app and no daemon. The process an ssh login starts connects to the
+Wayland socket in the account's `$XDG_RUNTIME_DIR`, serves one viewer and ends
+with it.
+
+| part | how |
+|---|---|
+| capture | `ext-image-copy-capture-v1`, straight into GPU memory, one request per frame and only when the rate control has room for one |
+| conversion | a Vulkan compute shader to NV12, BT.709 limited range |
+| encoding | NVENC on NVIDIA, a V4L2 memory-to-memory encoder elsewhere (Apple's AVE under Aurora Silicon) |
+| pointer and keys | two `uinput` devices, made when a viewer that is not view only configures the stream |
+| text | keys of the active layout where it has them, `virtual-keyboard-v1` for the rest |
+| clipboard | `ext-data-control-v1`, read only for a `copySelection` |
+
+There is no portal in it: the portal asks at the machine on every start. The
+compositor has to offer these protocols to `meshtop` instead. Dwerg does that
+for the programs in `allowed-programs`, under `[privacy]` in its settings:
+
+```toml
+[privacy]
+allowed-programs = ["/opt/fspec/current/bin/meshtop"]
+```
+
+The path may be a link. The file, the link and every folder on the way have to
+be writable by root alone, or any program of the account could put itself
+there. Every program that runs as the account can start `meshtop`, so this
+gives them the screen, as the switches do on macOS.
+
+A locked session needs a second list, `allowed-at-lock`, beside the first one.
+A program on both sees the lock screen and nothing under it, and the lock
+screen shows a sign while it does. Without it nothing is captured until the
+session is unlocked.
+
+The account also needs write access to `/dev/uinput`, by a udev rule such as
+`KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"`.
+Without it a viewer can only watch, and `config.input` is false.
+`meshtop desktop setup` says which of the two is missing.
+
+What differs from macOS:
+
+- When no picture came for 8 seconds the stream ends with `not_on_screen`. That
+  is a session behind another one, or a locked one without `allowed-at-lock`.
+- A viewer that is view only does not wake a display that is off.
+- Text that needs `virtual-keyboard-v1` is dropped at the lock screen. Keys of
+  the layout arrive there.
+- Apple's encoder takes at most 4096 by 4096 pixels, so all displays together
+  can fall back to H.264 where one display gets H.265.
+- With displays on two GPUs each one converts its own, and the encoder gets
+  the parts together.
 
 ## Wire format
 

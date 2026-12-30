@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 meshtop-core = { path = "../core" }
+meshtop-desktop = { path = "../desktop" }
 anyhow.workspace = true
 clap.workspace = true
 flate2 = "1.1"

@@ -1,11 +1,20 @@
-//! Where the screen streaming helper lives. Capture and input injection are
-//! macOS privacy grants, and macOS ties a grant to the app that uses it: the
-//! work is done by the signed "Meshtop Desktop" app, not by this binary.
+//! Whether this machine can stream its screen, and where the macOS helper lives.
+//! Capture and input injection are macOS privacy grants, and macOS ties a grant
+//! to the app that uses it: there the work is done by the signed "Meshtop
+//! Desktop" app, not by this binary. On Linux it is `meshtop-desktop`.
 
 use std::path::PathBuf;
 
 pub const LABEL: &str = "dev.formalsnake.meshtop.desktop";
 pub const APP: &str = "Meshtop Desktop.app";
+
+/// Whether `meshtop desktop stream` has a screen to show here.
+pub fn available() -> bool {
+    #[cfg(target_os = "linux")]
+    return meshtop_desktop::available();
+    #[cfg(not(target_os = "linux"))]
+    helper().is_some()
+}
 
 /// The helper app, or `None` on a machine that cannot stream its screen.
 #[cfg(target_os = "macos")]

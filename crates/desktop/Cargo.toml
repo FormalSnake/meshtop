@@ -1,0 +1,24 @@
+[package]
+name = "meshtop-desktop"
+description = "The Linux end of `meshtop desktop stream`: a Wayland desktop as rate-controlled video over stdio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ash = { version = "0.38", default-features = false, features = ["loaded", "std"] }
+libc = "0.2.191"
+libloading = "0.8"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+zbus = "6.8"
+
+[build-dependencies]
+naga = { version = "30", features = ["wgsl-in", "spv-out"] }

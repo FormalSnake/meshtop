@@ -1,6 +1,7 @@
-//! `meshtop desktop stream`: the caller's end of the screen stream. It only
-//! joins stdin and stdout to the helper app's unix socket; see
-//! docs/desktop-stream.md for why the helper is a separate app.
+//! `meshtop desktop stream`: the caller's end of the screen stream. On macOS it
+//! only joins stdin and stdout to the helper app's unix socket; see
+//! docs/desktop-stream.md for why the helper is a separate app. On Linux the
+//! stream itself is in `meshtop-desktop`.
 
 use std::io::Write;
 
@@ -14,6 +15,7 @@ pub enum DesktopCmd {
     Stream,
     /// Ask macOS for the two privacy switches the stream needs and say where
     /// to turn them on. Run once per Mac, by the account whose screen it is.
+    /// On Linux: say what the desktop does not allow yet.
     Setup,
 }
 
@@ -29,9 +31,28 @@ pub fn run(cmd: DesktopCmd) -> Result<i32> {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 fn setup() -> Result<i32> {
-    println!("Screen streaming needs macOS; this host is reached over VNC.");
+    let can_show = meshtop_desktop::available();
+    if !can_show {
+        println!("No desktop of this account lets {} capture its displays.", std::env::current_exe()?.display());
+        println!("It has to be logged in and offer ext-image-copy-capture-v1 to this program. In Dwerg that is");
+        println!("Settings > Privacy > Allowed Programs, or privacy.allowed-programs in its settings file.");
+    }
+    let can_control = std::fs::OpenOptions::new().write(true).open("/dev/uinput").is_ok();
+    if !can_control {
+        println!("This account may not write to /dev/uinput, so a viewer can watch but not control.");
+        println!("A udev rule with TAG+=\"uaccess\" for it gives it to whoever is logged in at the machine.");
+    }
+    if can_show && can_control {
+        println!("This desktop can be watched and controlled. Nothing to do.");
+    }
+    Ok(i32::from(!(can_show && can_control)))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn setup() -> Result<i32> {
+    println!("Screen streaming needs macOS or Linux; this host is reached over VNC.");
     Ok(1)
 }
 
@@ -131,7 +152,13 @@ fn refuse(reason: &str) {
     let _ = out.flush();
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn stream() -> Result<(), &'static str> {
+    meshtop_desktop::stream();
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn stream() -> Result<(), &'static str> {
     Err("unsupported_os")
 }
