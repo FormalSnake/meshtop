@@ -553,8 +553,11 @@ impl Session {
         let Some(chosen) = asked.or(self.displays.first()) else { return };
         let (id, connector) = (chosen.info.id.clone(), chosen.connector.clone());
         let (wayland, held) = (&self.wayland, &mut self.mode);
+        // A display is gone while someone else changes its mode. Whoever is in line for it stays there.
+        let is_in_line = self.fell_back && request.mode.is_some() && !request.view_only;
+        let is_in_line = is_in_line && held.as_ref().is_some_and(Held::waits);
         // The compositor says when it has changed the mode, which comes back here.
-        self.modes.update(&request, &id, self.fell_back, now(), |mode| {
+        let set = |mode| {
             let before = held.take();
             let is_same_display = before.as_ref().is_some_and(|before| before.is_on(&connector));
             if let Some(mode) = mode {
@@ -571,7 +574,10 @@ impl Session {
                 before.release(wayland);
             }
             true
-        });
+        };
+        if !is_in_line {
+            self.modes.update(&request, &id, self.fell_back, now(), set);
+        }
         let of = |display: &Display| (display.connector.clone(), display.info.clone());
         let target = if all && self.displays.len() > 1 {
             Target::new(ALL_DISPLAYS, self.displays.iter().map(of).collect())

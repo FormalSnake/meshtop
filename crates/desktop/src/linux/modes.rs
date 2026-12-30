@@ -99,9 +99,9 @@ impl Held {
         Some(held)
     }
 
-    /// Sets the mode if nobody else has the say. False when the display refuses it.
+    /// Sets the mode if nobody else has the say and the display is there. False when it refuses it.
     pub fn take_turn(&mut self, wayland: &Wayland) -> bool {
-        if self.has_turn || !self.turn.is_next() {
+        if self.has_turn || !self.turn.is_next() || wayland.mode(&self.connector).is_none() {
             return true;
         }
         self.has_turn = true;
@@ -116,6 +116,11 @@ impl Held {
         let before = read(&mut self.state).map_or(now, |(before, _)| before);
         // Written first: a process that ends in between leaves too much behind rather than too little.
         write(&mut self.state, before, next).is_ok() && wayland.set_mode(&self.connector, next)
+    }
+
+    /// Whether someone who asked before still has the say.
+    pub fn waits(&self) -> bool {
+        !self.has_turn
     }
 
     pub fn is_on(&self, connector: &str) -> bool {
