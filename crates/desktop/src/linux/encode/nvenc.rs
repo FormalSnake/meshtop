@@ -15,7 +15,8 @@ use crate::protocol::Codec;
 pub struct Nvenc {
     functions: nv::Functions,
     encoder: *mut c_void,
-    context: Context,
+    /// The encoder works in it.
+    _context: Context,
     input: *mut c_void,
     output: *mut c_void,
     initialize: nv::Initialize,
@@ -103,7 +104,7 @@ impl Nvenc {
             let mut this = Self {
                 functions,
                 encoder,
-                context,
+                _context: context,
                 input: null_mut(),
                 output: null_mut(),
                 initialize: zeroed(),
@@ -259,12 +260,19 @@ impl Encoder for Nvenc {
 
 impl Drop for Nvenc {
     fn drop(&mut self) {
-        // SAFETY: nothing of it is locked. It frees its buffers itself, and the context goes after it.
+        if self.encoder.is_null() {
+            return;
+        }
+        let functions = &self.functions;
+        // SAFETY: nothing of it is locked or being encoded, and the context goes after it.
         unsafe {
-            if !self.encoder.is_null()
-                && !self.context.handle.is_null()
-                && let Some(destroy) = self.functions.destroy
-            {
+            if let Some(destroy) = functions.destroy_input.filter(|_| !self.input.is_null()) {
+                destroy(self.encoder, self.input);
+            }
+            if let Some(destroy) = functions.destroy_bitstream.filter(|_| !self.output.is_null()) {
+                destroy(self.encoder, self.output);
+            }
+            if let Some(destroy) = functions.destroy {
                 destroy(self.encoder);
             }
         }

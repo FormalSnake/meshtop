@@ -85,8 +85,15 @@ pub struct Coded {
     /// Empty if the encoder dropped it.
     pub bytes: Vec<u8>,
     pub is_key: bool,
-    /// What the stream is called, which is in every key frame.
+    /// What the stream is called, with every key frame that a decoder can begin with.
     pub codec: Option<String>,
+}
+
+impl Coded {
+    /// Whether a viewer can show it. `has_begun` is that it has had a key frame of this stream.
+    pub fn is_shown(&self, has_begun: bool) -> bool {
+        if self.is_key { self.codec.is_some() } else { has_begun }
+    }
 }
 
 struct Part {
@@ -226,7 +233,7 @@ impl Worker {
         let packet = encoder.encode(&mut |room| fill(room, size, frames, places), about.key)?;
         let is_key = packet.is_key && !packet.bytes.is_empty();
         let bytes = if is_key { sets.complete(codec, encode::finish(codec, packet.bytes)) } else { packet.bytes };
-        let codec = if is_key { encode::codec_string(codec, &bytes) } else { None };
+        let codec = if is_key && sets.is_whole(codec) { encode::codec_string(codec, &bytes) } else { None };
         Ok(Coded { bytes, is_key, codec })
     }
 }
@@ -254,5 +261,18 @@ fn fill(room: Room, (width, height): (u32, u32), frames: &BTreeMap<u64, Frame>, 
     copy(frame, whole);
     for (device, place) in places.values().filter(|(device, _)| device != first) {
         copy(&frames[device], *place);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_key_frame_that_lacks_its_sets_is_never_shown() {
+        let coded = |is_key, codec: Option<&str>| Coded { bytes: vec![1], is_key, codec: codec.map(str::to_owned) };
+        assert!(coded(true, Some("avc1.4D0034")).is_shown(false));
+        assert!(!coded(true, None).is_shown(false) && !coded(true, None).is_shown(true));
+        assert!(coded(false, None).is_shown(true) && !coded(false, None).is_shown(false));
     }
 }

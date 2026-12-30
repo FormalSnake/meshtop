@@ -19,9 +19,45 @@ pub struct Held {
     desktop: Size,
     /// Everyone who wants a mode shares a lock on it. In it is what the display was before, and is now.
     state: File,
-    /// Locked by the one who has the say.
-    turn: File,
+    turn: Turn,
     has_turn: bool,
+}
+
+/// A place in the line of those who want a mode. It is given up when the process ends, however it does.
+struct Turn {
+    /// As long as the number of those who ever stood in the line. Each has a lock on the byte of its own number.
+    line: File,
+    number: i64,
+}
+
+impl Turn {
+    fn new(line: File) -> Option<Self> {
+        // Whoever comes at the same time waits until this one has its place.
+        lock(&line, libc::LOCK_EX);
+        let number = i64::try_from(line.metadata().ok()?.len()).ok()? + 1;
+        line.set_len(number as u64).ok()?;
+        let turn = Self { line, number };
+        let has_place = turn.place(libc::F_OFD_SETLK, number, 1).is_some();
+        lock(&turn.line, libc::LOCK_UN);
+        has_place.then_some(turn)
+    }
+
+    /// Locks bytes of the line, or asks who has. The answer is the kind of lock that is in the way.
+    fn place(&self, how: i32, from: i64, count: i64) -> Option<i32> {
+        // SAFETY: zeros are a valid value of it.
+        let mut place: libc::flock = unsafe { std::mem::zeroed() };
+        place.l_type = libc::F_WRLCK as _;
+        place.l_whence = libc::SEEK_SET as _;
+        (place.l_start, place.l_len) = (from, count);
+        // SAFETY: it is an open file, and `place` lives until the call returns.
+        let status = unsafe { libc::fcntl(self.line.as_raw_fd(), how, &mut place) };
+        (status == 0).then_some(place.l_type.into())
+    }
+
+    /// Whether all who came before have let go.
+    fn is_next(&self) -> bool {
+        self.place(libc::F_OFD_GETLK, 0, self.number) == Some(libc::F_UNLCK)
+    }
 }
 
 fn folder() -> Option<PathBuf> {
@@ -45,7 +81,7 @@ impl Held {
         wayland.mode_for(connector, desktop)?;
         let folder = folder()?;
         let name = connector.replace('/', "_");
-        let (mut state, turn) = (open(&folder.join(&name))?, open(&folder.join(name + ".turn"))?);
+        let (mut state, line) = (open(&folder.join(&name))?, open(&folder.join(name + ".line"))?);
         // Alone with it means that whoever wrote it is gone without a word. That still counts, unless
         // someone has changed the mode since.
         if lock(&state, libc::LOCK_EX | libc::LOCK_NB)
@@ -54,6 +90,7 @@ impl Held {
             state.set_len(0).ok()?;
         }
         lock(&state, libc::LOCK_SH);
+        let turn = Turn::new(line)?;
         let mut held = Self { connector: connector.to_owned(), desktop, state, turn, has_turn: false };
         if !held.take_turn(wayland) {
             held.release(wayland);
@@ -64,7 +101,7 @@ impl Held {
 
     /// Sets the mode if nobody else has the say. False when the display refuses it.
     pub fn take_turn(&mut self, wayland: &Wayland) -> bool {
-        if self.has_turn || !lock(&self.turn, libc::LOCK_EX | libc::LOCK_NB) {
+        if self.has_turn || !self.turn.is_next() {
             return true;
         }
         self.has_turn = true;
@@ -128,6 +165,24 @@ fn write(file: &mut File, before: Mode, set: Mode) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn turns_come_in_the_order_of_asking() {
+        let path = std::env::temp_dir().join(format!("meshtop-line-{}", std::process::id()));
+        let turn = || Turn::new(open(&path).unwrap()).unwrap();
+        let (first, second, third, fourth) = (turn(), turn(), turn(), turn());
+        let are_next = |turns: &[&Turn]| turns.iter().map(|turn| turn.is_next()).collect::<Vec<_>>();
+        assert_eq!(are_next(&[&first, &second, &third, &fourth]), [true, false, false, false]);
+        // One that leaves the line moves up those behind it, and nobody passes another.
+        drop(second);
+        assert_eq!(are_next(&[&first, &third, &fourth]), [true, false, false]);
+        drop(first);
+        let last = turn();
+        assert_eq!(are_next(&[&third, &fourth, &last]), [true, false, false]);
+        drop((third, fourth));
+        assert!(last.is_next());
+        fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn what_a_display_was_survives_in_its_file() {

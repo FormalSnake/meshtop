@@ -1,6 +1,7 @@
 //! `meshtop desktop stream` on Linux. The wire format and the behaviour are those of the macOS
 //! helper in `desktop-helper/`; docs/desktop-stream.md describes both.
 
+#[cfg(any(target_os = "linux", test))]
 mod choice;
 pub mod protocol;
 pub mod rate;

@@ -57,13 +57,23 @@ impl Sets {
         let sets = self.0.values().flat_map(|unit| [&[0, 0, 0, 1], &unit[..]].concat());
         sets.chain(frame.iter().copied()).collect()
     }
+
+    /// Whether the key frames it completes have all that a decoder needs.
+    pub fn is_whole(&self, codec: Codec) -> bool {
+        needed(codec).iter().all(|kind| self.0.contains_key(kind))
+    }
+}
+
+/// The kinds of sets that a decoder cannot begin without.
+fn needed(codec: Codec) -> &'static [u8] {
+    match codec {
+        Codec::H264 => &[7, 8],
+        Codec::Hevc => &[32, 33, 34],
+    }
 }
 
 fn is_set(codec: Codec, kind: u8) -> bool {
-    match codec {
-        Codec::H264 => matches!(kind, 7 | 8),
-        Codec::Hevc => matches!(kind, 32..=34),
-    }
+    needed(codec).contains(&kind)
 }
 
 fn is_picture(codec: Codec, kind: u8) -> bool {
@@ -292,6 +302,23 @@ mod tests {
         assert!(done.windows(4).any(|bytes| bytes == [0x28, 0xee, 0x3c, 0x81]));
         assert!(!done.windows(4).any(|bytes| bytes == [0x28, 0xee, 0x3c, 0x80]));
         assert_eq!(kinds(&done)[..2], [7, 8]);
+    }
+
+    #[test]
+    fn a_stream_is_whole_once_every_set_was_there() {
+        let picture = [0, 0, 0, 1, 0x25, 0xb8, 0x20];
+        let mut sets = Sets::default();
+        sets.complete(Codec::H264, [&[0, 0, 0, 1][..], &APPLE, &picture].concat());
+        assert!(!sets.is_whole(Codec::H264));
+        sets.complete(Codec::H264, [&[0, 0, 0, 1, 0x28, 0xee, 0x3c, 0x80], &picture[..]].concat());
+        assert!(sets.is_whole(Codec::H264));
+
+        let unit = |kind: u8| [0, 0, 0, 1, kind << 1, 1, 0xc];
+        let mut sets = Sets::default();
+        sets.complete(Codec::Hevc, [unit(33), unit(34), unit(19)].concat());
+        assert!(!sets.is_whole(Codec::Hevc));
+        sets.complete(Codec::Hevc, [unit(32), unit(19)].concat());
+        assert!(sets.is_whole(Codec::Hevc));
     }
 
     #[test]

@@ -26,7 +26,7 @@ use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum,
     backend::ObjectId,
     delegate_noop, event_created_child,
-    globals::{GlobalListContents, registry_queue_init},
+    globals::{GlobalList, GlobalListContents, registry_queue_init},
     protocol::{
         wl_buffer::{self, WlBuffer},
         wl_keyboard::{self, WlKeyboard},
@@ -100,6 +100,15 @@ pub struct Constraints {
 pub struct Display {
     pub info: DisplayInfo,
     pub connector: String,
+    /// The id it has beside another monitor with the same serial number, also when it has a shorter one now.
+    long_id: String,
+}
+
+impl Display {
+    /// Whether a viewer that remembers this id means this display.
+    pub fn is(&self, id: &str) -> bool {
+        self.info.id == id || self.long_id == id
+    }
 }
 
 /// One plane of a picture in the memory of a GPU.
@@ -167,6 +176,15 @@ struct Heads {
     manager: Option<ZwlrOutputManagerV1>,
     all: Vec<Head>,
     modes: HashMap<ObjectId, Mode>,
+    named: Vec<Named>,
+}
+
+/// What a viewer remembers a display by, for as long as it is there.
+struct Named {
+    connector: String,
+    /// Its make, model and serial number.
+    identity: [String; 3],
+    id: String,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -255,39 +273,72 @@ pub fn captures() -> bool {
         return false;
     }
     let ask = || {
-        let has_all = has_globals();
+        let has_all = can_capture();
         IS_ASKING.store(false, Ordering::Release);
         has_all
     };
     within(ANSWERS, ask).unwrap_or(false)
 }
 
-/// Whether there is all that `Wayland::open` cannot do without, and a display.
-fn has_globals() -> bool {
-    let Some(connection) = socket().and_then(connect) else { return false };
-    let Ok((globals, _)) = registry_queue_init::<Probe>(&connection) else { return false };
-    let all = globals.contents().clone_list();
-    let needs = [
-        ExtOutputImageCaptureSourceManagerV1::interface(),
-        ExtImageCopyCaptureManagerV1::interface(),
-        ZwpLinuxDmabufV1::interface(),
-        ZwlrOutputManagerV1::interface(),
-        WlOutput::interface(),
-    ];
-    needs.iter().all(|needed| all.iter().any(|global| global.interface == needed.name))
+fn can_capture() -> bool {
+    let (events, _unheard) = channel();
+    let Ok(mut begun) = Begun::new(events) else { return false };
+    begun.hear().is_ok() && begun.capture().is_ok() && !begun.displays().is_empty()
 }
 
-struct Probe;
+/// What a compositor needs to have for pictures of its displays.
+type Capture = (ExtOutputImageCaptureSourceManagerV1, ExtImageCopyCaptureManagerV1, ZwpLinuxDmabufV1);
 
-impl Dispatch<WlRegistry, GlobalListContents> for Probe {
-    fn event(
-        _: &mut Self,
-        _: &WlRegistry,
-        _: wl_registry::Event,
-        _: &GlobalListContents,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
+/// A connection that knows the displays, and asks for nothing else yet.
+struct Begun {
+    connection: Connection,
+    globals: GlobalList,
+    queue: EventQueue<Heard>,
+    heard: Heard,
+}
+
+impl Begun {
+    fn new(events: Sender<Event>) -> Result<Self, &'static str> {
+        let connection = socket().and_then(connect).ok_or("no_desktop_session")?;
+        let (globals, queue) = registry_queue_init::<Heard>(&connection).map_err(|_| "no_desktop_session")?;
+        let handle = queue.handle();
+        let manager: ZwlrOutputManagerV1 = globals.bind(&handle, 2..=4, ()).map_err(|_| "capture")?;
+        for global in globals.contents().clone_list() {
+            if global.interface == WlOutput::interface().name && global.version >= 4 {
+                globals.registry().bind::<WlOutput, _, _>(global.name, 4, &handle, global.name);
+            }
+        }
+        let heard = Heard {
+            events,
+            outputs: Outputs::default(),
+            heads: Arc::new(Mutex::new(Heads { manager: Some(manager), ..Heads::default() })),
+            layout: Arc::default(),
+            constraints: HashMap::new(),
+            frames: HashMap::new(),
+            offers: HashMap::new(),
+        };
+        Ok(Self { connection, globals, queue, heard })
+    }
+
+    /// Once for what was bound before, and once for the names and modes that came with it.
+    fn hear(&mut self) -> Result<(), &'static str> {
+        for _ in 0..2 {
+            self.queue.roundtrip(&mut self.heard).map_err(|_| "no_desktop_session")?;
+        }
+        Ok(())
+    }
+
+    fn capture(&self) -> Result<Capture, &'static str> {
+        let handle = self.queue.handle();
+        // A compositor that has these only for programs the user allowed does not name them to others.
+        let sources = self.globals.bind(&handle, 1..=1, ()).map_err(|_| "screen_recording")?;
+        let copies = self.globals.bind(&handle, 1..=1, ()).map_err(|_| "screen_recording")?;
+        let dmabufs = self.globals.bind(&handle, 3..=4, ()).map_err(|_| "capture")?;
+        Ok((sources, copies, dmabufs))
+    }
+
+    fn displays(&self) -> Vec<Display> {
+        lock(&self.heard.heads).displays(&lock(&self.heard.outputs))
     }
 }
 
@@ -298,11 +349,8 @@ impl Wayland {
     }
 
     fn connect(events: Sender<Event>) -> Result<Self, Refusal> {
-        let connection = socket().and_then(connect).ok_or("no_desktop_session")?;
-        let (globals, mut queue): (_, EventQueue<Heard>) =
-            registry_queue_init(&connection).map_err(|_| "no_desktop_session")?;
-        let handle = queue.handle();
-        let manager: ZwlrOutputManagerV1 = globals.bind(&handle, 2..=4, ()).map_err(|_| "capture")?;
+        let mut begun = Begun::new(events)?;
+        let (globals, handle) = (&begun.globals, begun.queue.handle());
         let seat: Option<WlSeat> = globals.bind(&handle, 1..=7, ()).ok();
         if let Some(seat) = &seat {
             seat.get_keyboard(&handle, ());
@@ -315,32 +363,11 @@ impl Wayland {
         let keyboards: Option<ZwpVirtualKeyboardManagerV1> = globals.bind(&handle, 1..=1, ()).ok();
         let keyboard =
             keyboards.zip(seat.as_ref()).map(|(manager, seat)| manager.create_virtual_keyboard(seat, &handle, ()));
-        for global in globals.contents().clone_list() {
-            if global.interface == WlOutput::interface().name && global.version >= 4 {
-                globals.registry().bind::<WlOutput, _, _>(global.name, 4, &handle, global.name);
-            }
-        }
-        let outputs = Outputs::default();
-        let heads = Arc::new(Mutex::new(Heads { manager: Some(manager), ..Heads::default() }));
-        let layout = Arc::<Mutex<_>>::default();
-        let mut heard = Heard {
-            events,
-            outputs: outputs.clone(),
-            heads: heads.clone(),
-            layout: layout.clone(),
-            constraints: HashMap::new(),
-            frames: HashMap::new(),
-            offers: HashMap::new(),
-        };
-        // Once for what was bound here, and once for the names and modes that came with it.
-        for _ in 0..2 {
-            queue.roundtrip(&mut heard).map_err(|_| "no_desktop_session")?;
-        }
-        let refuse = |reason| Refusal { reason, displays: lock(&heads).displays(&lock(&outputs)) };
-        // A compositor that has these only for programs the user allowed does not name them to others.
-        let sources = globals.bind(&handle, 1..=1, ()).map_err(|_| refuse("screen_recording"))?;
-        let copies = globals.bind(&handle, 1..=1, ()).map_err(|_| refuse("screen_recording"))?;
-        let dmabufs = globals.bind(&handle, 3..=4, ()).map_err(|_| refuse("capture"))?;
+        begun.hear()?;
+        let (sources, copies, dmabufs) =
+            begun.capture().map_err(|reason| Refusal { reason, displays: begun.displays() })?;
+        let Begun { connection, mut queue, mut heard, .. } = begun;
+        let (outputs, heads, layout) = (heard.outputs.clone(), heard.heads.clone(), heard.layout.clone());
         thread::spawn(move || {
             while queue.blocking_dispatch(&mut heard).is_ok() {}
             let _ = heard.events.send(Event::CompositorGone);
@@ -582,18 +609,8 @@ fn shared(text: &str) -> io::Result<(File, u32)> {
 }
 
 impl Head {
-    fn identity(&self) -> [&str; 3] {
-        [&self.make, &self.model, &self.serial].map(|part| part.trim())
-    }
-
-    /// What a viewer remembers the display by. A monitor without a serial number is told from others of its
-    /// kind by its connector, also while there is no other: its name must not change when one is plugged in.
-    /// Of two with the same number, the one that was there first keeps the name without a connector.
-    fn id(&self, is_known: bool) -> String {
-        let own = self.identity();
-        let has_number = !own[2].trim_matches('0').is_empty();
-        let connector = if has_number && !is_known { "" } else { &self.name };
-        own.into_iter().chain([connector]).filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ")
+    fn identity(&self) -> [String; 3] {
+        [&self.make, &self.model, &self.serial].map(|part| part.trim().to_owned())
     }
 
     fn logical(&self, size: (i32, i32)) -> (i32, i32) {
@@ -607,20 +624,47 @@ impl Head {
     }
 }
 
+fn long_id([make, model, serial]: &[String; 3], connector: &str) -> String {
+    [make, model, serial, connector].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+/// Names the displays that are there, by connector and identity. One keeps its name until it is gone. A new
+/// monitor without a serial number is told from others of its kind by its connector, also while there is no
+/// other: its name must not change when one is plugged in. Of two with the same number only the first has a
+/// name without a connector.
+fn named(before: &[Named], present: Vec<(String, [String; 3])>) -> Vec<Named> {
+    let kept = |(connector, identity): &(String, [String; 3])| {
+        let same = before.iter().find(|one| one.connector == *connector && one.identity == *identity)?;
+        Some(same.id.clone())
+    };
+    let mut taken: Vec<_> = present.iter().filter_map(kept).collect();
+    let name = |one: (String, [String; 3])| {
+        let id = kept(&one).unwrap_or_else(|| {
+            let has_number = !one.1[2].trim_matches('0').is_empty();
+            let short = long_id(&one.1, "");
+            let id = if has_number && !taken.contains(&short) { short } else { long_id(&one.1, &one.0) };
+            taken.push(id.clone());
+            id
+        });
+        Named { connector: one.0, identity: one.1, id }
+    };
+    present.into_iter().map(name).collect()
+}
+
 impl Heads {
     /// Those that are on and can be captured, the main one first.
-    fn displays(&self, outputs: &HashMap<String, (u32, WlOutput)>) -> Vec<Display> {
+    fn displays(&mut self, outputs: &HashMap<String, (u32, WlOutput)>) -> Vec<Display> {
         let on: Vec<_> = self.all.iter().filter(|head| head.enabled && outputs.contains_key(&head.name)).collect();
+        self.named = named(&self.named, on.iter().map(|head| (head.name.clone(), head.identity())).collect());
         // No protocol says which display is the main one. By convention it is where the desktop begins.
         let main = on.iter().min_by_key(|head| head.position.0.abs() + head.position.1.abs()).map(|head| &head.name);
         let mut displays: Vec<_> = on
             .iter()
-            .enumerate()
-            .filter_map(|(index, head)| {
+            .zip(&self.named)
+            .filter_map(|(head, named)| {
                 let now = self.modes.get(head.current.as_ref()?)?.size;
                 let (width, height) = head.logical(now);
                 let (pixel_width, pixel_height) = head.turn(now);
-                let is_known = on[..index].iter().any(|other| other.identity() == head.identity());
                 let mut modes: Vec<DisplayMode> = Vec::new();
                 for size in head.modes.iter().filter_map(|mode| Some(self.modes.get(&mode.id())?.size)) {
                     let (width, height) = head.logical(size);
@@ -637,7 +681,7 @@ impl Heads {
                     model => model,
                 };
                 let info = DisplayInfo {
-                    id: head.id(is_known),
+                    id: named.id.clone(),
                     name: name.to_owned(),
                     main: Some(&head.name) == main,
                     x: head.position.0,
@@ -648,7 +692,8 @@ impl Heads {
                     pixel_height,
                     modes,
                 };
-                Some(Display { info, connector: head.name.clone() })
+                let long_id = long_id(&named.identity, &named.connector);
+                Some(Display { info, connector: head.name.clone(), long_id })
             })
             .collect();
         displays.sort_by_key(|display| !display.info.main);
@@ -1019,6 +1064,24 @@ mod tests {
         let map = keymap(&['a', '€', '\n']);
         assert!(map.contains("<K0> = 9;") && map.contains("<K2> = 11;"));
         assert!(map.contains("key <K1> { [ U20AC ] };") && map.contains("key <K2> { [ Return ] };"));
+    }
+
+    #[test]
+    fn a_display_keeps_its_name_when_its_twin_goes() {
+        let one = |connector: &str, serial: &str| {
+            (connector.to_owned(), ["Dell".to_owned(), "U27".to_owned(), serial.to_owned()])
+        };
+        let ids = |all: &[Named]| all.iter().map(|one| one.id.clone()).collect::<Vec<_>>();
+        let both = named(&[], vec![one("DP-1", "7"), one("DP-2", "7")]);
+        assert_eq!(ids(&both), ["Dell U27 7", "Dell U27 7 DP-2"]);
+        let second = named(&both, vec![one("DP-2", "7")]);
+        assert_eq!(ids(&second), ["Dell U27 7 DP-2"]);
+        // In whatever order they are listed when the first one is back.
+        let back = named(&second, vec![one("DP-1", "7"), one("DP-2", "7")]);
+        assert_eq!(ids(&back), ["Dell U27 7", "Dell U27 7 DP-2"]);
+        // One that moves to another connector is still itself, and one without a number is its connector.
+        assert_eq!(ids(&named(&back, vec![one("DP-3", "7")])), ["Dell U27 7"]);
+        assert_eq!(ids(&named(&[], vec![one("DP-1", "0000")])), ["Dell U27 0000 DP-1"]);
     }
 
     #[test]

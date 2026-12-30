@@ -82,12 +82,17 @@ pub struct Gpu {
     entry: ManuallyDrop<Entry>,
 }
 
-/// A picture that the compositor draws into.
-pub struct Picture {
+/// What the GPU has of a picture. Whatever of it is null was not made yet.
+struct Drawing {
     gpu: Rc<Gpu>,
     image: vk::Image,
     view: vk::ImageView,
     memory: vk::DeviceMemory,
+}
+
+/// A picture that the compositor draws into.
+pub struct Picture {
+    drawing: Drawing,
     pub size: (u32, u32),
     pub format: u32,
     pub modifier: u64,
@@ -150,23 +155,65 @@ impl Gpu {
         // SAFETY: for all of this function, what is passed was made here and lives until the call returns.
         unsafe {
             let instance = entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&about), None)?;
-            let (physical, family) = Self::find(&instance, number)?.ok_or(vk::Result::ERROR_INCOMPATIBLE_DRIVER)?;
+            let (physical, family, device) = match Self::device(&instance, number) {
+                Ok(found) => found,
+                Err(error) => {
+                    instance.destroy_instance(None);
+                    return Err(error);
+                }
+            };
+            // What is still missing when something fails is null, which may be freed as well.
+            let mut gpu = Self {
+                memory: instance.get_physical_device_memory_properties(physical),
+                exports: khr::external_memory_fd::Device::new(&instance, &device),
+                layouts: ext::image_drm_format_modifier::Device::new(&instance, &device),
+                queue: device.get_device_queue(family, 0),
+                device,
+                instance,
+                physical,
+                family,
+                pool: vk::CommandPool::null(),
+                commands: vk::CommandBuffer::null(),
+                fence: vk::Fence::null(),
+                sampler: vk::Sampler::null(),
+                sets: vk::DescriptorSetLayout::null(),
+                descriptors: vk::DescriptorPool::null(),
+                layout: vk::PipelineLayout::null(),
+                pipeline: vk::Pipeline::null(),
+                is_lost: Cell::new(false),
+                entry: ManuallyDrop::new(entry),
+            };
+            gpu.prepare()?;
+            Ok(gpu)
+        }
+    }
+
+    unsafe fn device(instance: &ash::Instance, number: u64) -> Outcome<(vk::PhysicalDevice, u32, ash::Device)> {
+        // SAFETY: as in `open`.
+        unsafe {
+            let (physical, family) = Self::find(instance, number)?.ok_or(vk::Result::ERROR_INCOMPATIBLE_DRIVER)?;
             let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&[1.])];
             let needs = NEEDS.map(CStr::as_ptr);
             let wanted = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&needs);
-            let device = instance.create_device(physical, &wanted, None)?;
-            let queue = device.get_device_queue(family, 0);
-            let pool = device.create_command_pool(
+            Ok((physical, family, instance.create_device(physical, &wanted, None)?))
+        }
+    }
+
+    unsafe fn prepare(&mut self) -> Outcome<()> {
+        let device = &self.device;
+        // SAFETY: as in `open`.
+        unsafe {
+            self.pool = device.create_command_pool(
                 &vk::CommandPoolCreateInfo::default()
-                    .queue_family_index(family)
+                    .queue_family_index(self.family)
                     .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
                 None,
             )?;
-            let commands = device.allocate_command_buffers(
-                &vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1),
+            self.commands = device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(1),
             )?[0];
-            let fence = device.create_fence(&vk::FenceCreateInfo::default(), None)?;
-            let sampler = device.create_sampler(
+            self.fence = device.create_fence(&vk::FenceCreateInfo::default(), None)?;
+            self.sampler = device.create_sampler(
                 &vk::SamplerCreateInfo::default()
                     .mag_filter(vk::Filter::LINEAR)
                     .min_filter(vk::Filter::LINEAR)
@@ -190,22 +237,22 @@ impl Gpu {
                         .stage_flags(vk::ShaderStageFlags::COMPUTE)
                 })
                 .collect();
-            let sets = device.create_descriptor_set_layout(
+            self.sets = device.create_descriptor_set_layout(
                 &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
                 None,
             )?;
             // One set for each `Frame`, of which there are as many as displays, and a few while sizes change.
             const FRAMES: u32 = 64;
             let sizes = kinds.map(|kind| vk::DescriptorPoolSize::default().ty(kind).descriptor_count(FRAMES));
-            let descriptors = device.create_descriptor_pool(
+            self.descriptors = device.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
                     .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
                     .max_sets(FRAMES)
                     .pool_sizes(&sizes),
                 None,
             )?;
-            let all_sets = [sets];
-            let layout =
+            let all_sets = [self.sets];
+            self.layout =
                 device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&all_sets), None)?;
             let mut code = std::io::Cursor::new(include_bytes!(concat!(env!("OUT_DIR"), "/convert.spv")));
             let code = ash::util::read_spv(&mut code).map_err(|_| vk::Result::ERROR_INVALID_SHADER_NV)?;
@@ -216,31 +263,13 @@ impl Gpu {
                 .name(c"main");
             let pipelines = device.create_compute_pipelines(
                 vk::PipelineCache::null(),
-                &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)],
+                &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(self.layout)],
                 None,
             );
             device.destroy_shader_module(shader, None);
-            Ok(Self {
-                memory: instance.get_physical_device_memory_properties(physical),
-                exports: khr::external_memory_fd::Device::new(&instance, &device),
-                layouts: ext::image_drm_format_modifier::Device::new(&instance, &device),
-                pipeline: pipelines.map_err(|(_, error)| error)?[0],
-                device,
-                instance,
-                physical,
-                queue,
-                family,
-                pool,
-                commands,
-                fence,
-                sampler,
-                sets,
-                descriptors,
-                layout,
-                is_lost: Cell::new(false),
-                entry: ManuallyDrop::new(entry),
-            })
+            self.pipeline = pipelines.map_err(|(_, error)| error)?[0];
         }
+        Ok(())
     }
 
     unsafe fn find(instance: &ash::Instance, number: u64) -> Outcome<Option<(vk::PhysicalDevice, u32)>> {
@@ -315,7 +344,7 @@ impl Gpu {
             (!both.is_empty()).then_some((*code, *format, both))
         });
         let (code, format, modifiers) = choice.ok_or(vk::Result::ERROR_FORMAT_NOT_SUPPORTED)?;
-        // SAFETY: every object is made here for this device, and is given to `Picture`, which frees it.
+        // SAFETY: every object is made here for this device, and is given to `Drawing` at once, which frees it.
         unsafe {
             let mut shared = vk::ExternalMemoryImageCreateInfo::default().handle_types(DMABUF);
             let mut layouts = vk::ImageDrmFormatModifierListCreateInfoEXT::default().drm_format_modifiers(&modifiers);
@@ -331,33 +360,32 @@ impl Gpu {
                 .push_next(&mut shared)
                 .push_next(&mut layouts);
             let image = self.device.create_image(&info, None)?;
+            let (view, memory) = (vk::ImageView::null(), vk::DeviceMemory::null());
+            let mut drawing = Drawing { gpu: self.clone(), image, view, memory };
             let needs = self.device.get_image_memory_requirements(image);
             let mut alone = vk::MemoryDedicatedAllocateInfo::default().image(image);
             let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(DMABUF);
             let info = vk::MemoryAllocateInfo::default().push_next(&mut alone).push_next(&mut export);
             let wanted = [vk::MemoryPropertyFlags::DEVICE_LOCAL, vk::MemoryPropertyFlags::empty()];
-            let (memory, _) = self.allocate(&needs, &wanted, info)?;
-            self.device.bind_image_memory(image, memory, 0)?;
+            (drawing.memory, _) = self.allocate(&needs, &wanted, info)?;
+            self.device.bind_image_memory(image, drawing.memory, 0)?;
             let mut chosen = vk::ImageDrmFormatModifierPropertiesEXT::default();
             self.layouts.get_image_drm_format_modifier_properties(image, &mut chosen)?;
             let plane = vk::ImageSubresource::default().aspect_mask(vk::ImageAspectFlags::MEMORY_PLANE_0_EXT);
             let plane = self.device.get_image_subresource_layout(image, plane);
-            let info = vk::MemoryGetFdInfoKHR::default().memory(memory).handle_type(DMABUF);
+            let info = vk::MemoryGetFdInfoKHR::default().memory(drawing.memory).handle_type(DMABUF);
             let shared = OwnedFd::from_raw_fd(self.exports.get_memory_fd(&info)?);
             let info = vk::ImageViewCreateInfo::default()
                 .image(image)
                 .view_type(vk::ImageViewType::TYPE_2D)
                 .format(format)
                 .subresource_range(WHOLE);
-            let view = self.device.create_image_view(&info, None)?;
+            drawing.view = self.device.create_image_view(&info, None)?;
             self.run(|commands| {
                 self.hand(commands, image, vk::ImageLayout::UNDEFINED, (self.family, vk::QUEUE_FAMILY_FOREIGN_EXT));
             })?;
             Ok(Picture {
-                gpu: self.clone(),
-                image,
-                view,
-                memory,
+                drawing,
                 size: constraints.size,
                 format: code,
                 modifier: chosen.drm_format_modifier,
@@ -419,12 +447,23 @@ impl Gpu {
         let colour = stride * height as usize;
         // 256 is the most that a GPU may ask for between the offsets of buffers.
         let part = (colour + colour / 2).next_multiple_of(256);
-        // SAFETY: every object is made here for this device, and is given to `Frame`, which frees it.
+        // SAFETY: every object is made here for this device, and is given to `Frame` at once, which frees it.
         unsafe {
             let info = vk::BufferCreateInfo::default()
                 .size((part + size_of::<Part>()) as u64)
                 .usage(vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_BUFFER);
             let buffer = self.device.create_buffer(&info, None)?;
+            let mut frame = Frame {
+                gpu: self.clone(),
+                buffer,
+                memory: vk::DeviceMemory::null(),
+                at: NonNull::dangling(),
+                part,
+                is_coherent: false,
+                set: vk::DescriptorSet::null(),
+                stride,
+                colour,
+            };
             let needs = self.device.get_buffer_memory_requirements(buffer);
             use vk::MemoryPropertyFlags as F;
             // The encoder reads all of it, which is very slow from memory that has no cache.
@@ -434,21 +473,22 @@ impl Gpu {
                 F::HOST_VISIBLE,
             ];
             let (memory, kind) = self.allocate(&needs, &wanted, vk::MemoryAllocateInfo::default())?;
+            (frame.memory, frame.is_coherent) = (memory, kind.contains(F::HOST_COHERENT));
             self.device.bind_buffer_memory(buffer, memory, 0)?;
             let at = self.device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())?;
-            let at = NonNull::new(at.cast::<u8>()).ok_or(vk::Result::ERROR_MEMORY_MAP_FAILED)?;
-            at.write_bytes(16, colour);
-            at.add(colour).write_bytes(128, colour / 2);
+            frame.at = NonNull::new(at.cast::<u8>()).ok_or(vk::Result::ERROR_MEMORY_MAP_FAILED)?;
+            frame.at.write_bytes(16, colour);
+            frame.at.add(colour).write_bytes(128, colour / 2);
             let layouts = [self.sets];
             let info = vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.descriptors).set_layouts(&layouts);
-            let set = self.device.allocate_descriptor_sets(&info)?[0];
+            frame.set = self.device.allocate_descriptor_sets(&info)?[0];
             let sampler = [vk::DescriptorImageInfo::default().sampler(self.sampler)];
             let uniform = [vk::DescriptorBufferInfo::default()
                 .buffer(buffer)
                 .offset(part as u64)
                 .range(size_of::<Part>() as u64)];
             let storage = [vk::DescriptorBufferInfo::default().buffer(buffer).range((colour + colour / 2) as u64)];
-            let to = |binding| vk::WriteDescriptorSet::default().dst_set(set).dst_binding(binding);
+            let to = |binding| vk::WriteDescriptorSet::default().dst_set(frame.set).dst_binding(binding);
             self.device.update_descriptor_sets(
                 &[
                     to(1).descriptor_type(vk::DescriptorType::SAMPLER).image_info(&sampler),
@@ -457,9 +497,7 @@ impl Gpu {
                 ],
                 &[],
             );
-            let is_coherent = kind.contains(F::HOST_COHERENT);
-            let gpu = self.clone();
-            Ok(Frame { gpu, buffer, memory, at, part, is_coherent, set, stride, colour })
+            Ok(frame)
         }
     }
 }
@@ -469,6 +507,10 @@ impl Frame {
     /// After an error the GPU can still be at it, so nothing of it is used or freed any more.
     pub fn convert(&mut self, picture: &Picture, transform: u32, place: Place) -> Outcome<()> {
         let gpu = &self.gpu;
+        // The one before may still be reading what is written below.
+        if gpu.is_lost.get() {
+            return Err(vk::Result::ERROR_DEVICE_LOST);
+        }
         let (turn, origin) = turned(transform);
         let (across, down) =
             if turn[0] == 0. { (picture.size.1, picture.size.0) } else { (picture.size.0, picture.size.1) };
@@ -491,8 +533,9 @@ impl Frame {
             if !self.is_coherent {
                 gpu.device.flush_mapped_memory_ranges(&all)?;
             }
-            let from =
-                [vk::DescriptorImageInfo::default().image_view(picture.view).image_layout(vk::ImageLayout::GENERAL)];
+            let from = [vk::DescriptorImageInfo::default()
+                .image_view(picture.drawing.view)
+                .image_layout(vk::ImageLayout::GENERAL)];
             let write = vk::WriteDescriptorSet::default()
                 .dst_set(self.set)
                 .dst_binding(0)
@@ -501,7 +544,7 @@ impl Frame {
             gpu.device.update_descriptor_sets(&[write], &[]);
             gpu.run(|commands| {
                 let (us, others) = (gpu.family, vk::QUEUE_FAMILY_FOREIGN_EXT);
-                gpu.hand(commands, picture.image, vk::ImageLayout::GENERAL, (others, us));
+                gpu.hand(commands, picture.drawing.image, vk::ImageLayout::GENERAL, (others, us));
                 gpu.device.cmd_bind_pipeline(commands, vk::PipelineBindPoint::COMPUTE, gpu.pipeline);
                 let sets = [self.set];
                 gpu.device.cmd_bind_descriptor_sets(
@@ -525,7 +568,7 @@ impl Frame {
                     &[],
                     &[],
                 );
-                gpu.hand(commands, picture.image, vk::ImageLayout::GENERAL, (us, others));
+                gpu.hand(commands, picture.drawing.image, vk::ImageLayout::GENERAL, (us, others));
             })?;
             if !self.is_coherent {
                 gpu.device.invalidate_mapped_memory_ranges(&all)?;
@@ -555,7 +598,7 @@ impl Drop for Frame {
     }
 }
 
-impl Drop for Picture {
+impl Drop for Drawing {
     fn drop(&mut self) {
         if self.gpu.is_lost.get() {
             return;
@@ -613,25 +656,49 @@ mod tests {
         }
     }
 
+    fn first() -> (u64, Rc<Gpu>) {
+        use std::os::unix::fs::MetadataExt;
+        let number = std::fs::metadata("/dev/dri/renderD128").unwrap().rdev();
+        (number, Rc::new(Gpu::open(number).unwrap()))
+    }
+
+    /// Needs a GPU: `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn nothing_is_written_for_a_gpu_that_did_not_finish() {
+        let (device, gpu) = first();
+        let formats = FORMATS.map(|(code, format)| (code, gpu.modifiers(format))).to_vec();
+        let picture = gpu.picture(&Constraints { size: (300, 200), device, formats }).unwrap();
+        let mut frame = gpu.frame(160, 100).unwrap();
+        // SAFETY: the `Part` is mapped, and nothing runs on the GPU.
+        let part = |frame: &Frame| unsafe { frame.at.add(frame.part).cast::<[u8; size_of::<Part>()]>().read() };
+        frame.convert(&picture, 0, Place { x: 0, y: 0, width: 160, height: 100 }).unwrap();
+        let before = part(&frame);
+        gpu.is_lost.set(true);
+        let second = frame.convert(&picture, 0, Place { x: 0, y: 0, width: 80, height: 50 });
+        assert_eq!(second, Err(vk::Result::ERROR_DEVICE_LOST));
+        assert_eq!(part(&frame), before);
+        gpu.is_lost.set(false);
+    }
+
     /// Needs a GPU: `cargo test -- --ignored`.
     #[test]
     #[ignore]
     fn a_colour_comes_out_as_bt709() {
-        use std::os::unix::fs::MetadataExt;
-        let number = std::fs::metadata("/dev/dri/renderD128").unwrap().rdev();
-        let gpu = Rc::new(Gpu::open(number).unwrap());
+        let (number, gpu) = first();
         for (code, format) in FORMATS {
             let modifiers = gpu.modifiers(format);
             assert!(!modifiers.is_empty(), "{code:x}");
             for modifier in modifiers {
                 let formats = vec![(code, vec![modifier])];
                 let picture = gpu.picture(&Constraints { size: (300, 200), device: number, formats }).unwrap();
-                let colour = vk::ClearColorValue { float32: [1., 0.5, 0.25, 1.] };
+                // Exact steps of eight bits, since GPUs do not agree on how to round a half.
+                let colour = vk::ClearColorValue { float32: [1., 128. / 255., 64. / 255., 1.] };
                 // SAFETY: it is a picture of this GPU that nobody else uses.
                 gpu.run(|commands| unsafe {
                     gpu.device.cmd_clear_color_image(
                         commands,
-                        picture.image,
+                        picture.drawing.image,
                         vk::ImageLayout::GENERAL,
                         &colour,
                         &[WHOLE],

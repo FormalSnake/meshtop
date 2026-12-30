@@ -299,12 +299,12 @@ fn attend(mut session: Session, events: Sender<Event>, heard: &Receiver<Event>) 
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
-        if session.is_over {
-            break;
-        }
-        if now() >= ticks_at {
+        if !session.is_over && now() >= ticks_at {
             session.tick();
             ticks_at = now() + TICK;
+        }
+        if session.is_over {
+            break;
         }
         session.ask();
     }
@@ -442,7 +442,9 @@ impl Session {
                 offer.destroy();
             }
             Event::Copied(number, text) => {
-                if self.copying.take_if(|copying| copying.number == number).is_some() {
+                // The tick that forgets a request comes some time after its end.
+                if self.copying.take_if(|copying| copying.number == number).is_some_and(|copying| now() < copying.until)
+                {
                     self.send(message(kind::CLIPBOARD, text.as_bytes()));
                 }
             }
@@ -546,7 +548,7 @@ impl Session {
     fn reconcile(&mut self, anew: bool) {
         let Some(request) = self.request.clone() else { return };
         let all = request.display.as_deref() == Some(ALL_DISPLAYS);
-        let asked = self.displays.iter().find(|one| Some(&one.info.id) == request.display.as_ref());
+        let asked = self.displays.iter().find(|one| request.display.as_ref().is_some_and(|id| one.is(id)));
         self.fell_back = request.display.is_some() && !all && asked.is_none();
         let Some(chosen) = asked.or(self.displays.first()) else { return };
         let (id, connector) = (chosen.info.id.clone(), chosen.connector.clone());
@@ -818,8 +820,12 @@ impl Session {
             }
         }
         let frame = match frame {
-            Ok(frame) if frame.bytes.is_empty() => return self.lost(about),
-            Ok(frame) if self.codec.is_some() || frame.codec.is_some() => Ok(frame),
+            Ok(frame) if frame.bytes.is_empty() => {
+                self.lost(about);
+                let outcome = self.choice.picture_dropped();
+                return self.settle(outcome, "the encoder gives no video");
+            }
+            Ok(frame) if frame.is_shown(self.codec.is_some()) => Ok(frame),
             Ok(_) => {
                 self.force_key = true;
                 Err("the video has no parameter sets".to_owned())
