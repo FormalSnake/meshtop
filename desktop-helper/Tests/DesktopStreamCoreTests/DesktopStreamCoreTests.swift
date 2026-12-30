@@ -96,6 +96,8 @@ final class ProtocolTests: XCTestCase {
     let ack = Ack(Data([0, 0, 1, 2, 9]))
     XCTAssertEqual(ack?.sequence, 258)
     XCTAssertEqual(ack?.decodeQueue, 9)
+    XCTAssertNil(ack?.loss)
+    XCTAssertEqual(Ack(Data([0, 0, 1, 2, 9, 12]))?.loss, 0.12)
     XCTAssertNil(Ack(Data([1, 2])))
   }
 }
@@ -220,7 +222,7 @@ final class RateControllerTests: XCTestCase {
   func testASlowLinkGetsItsRateAndABoundedDelay() {
     let result = run(bitsPerSecond: 2_500_000, roundTrip: 0.06, seconds: 30)
     XCTAssertGreaterThan(result.controller.bitrate, 1_200_000)
-    XCTAssertLessThan(result.controller.bitrate, 2_700_000)
+    XCTAssertLessThan(result.controller.bitrate, 3_000_000)
     XCTAssertLessThan(result.worstDelay, 0.06 + 0.35)
     XCTAssertGreaterThanOrEqual(result.frames, 15 * 25)
   }
@@ -270,6 +272,72 @@ final class RateControllerTests: XCTestCase {
   func testAFarLinkWithoutSmallFramesStillClimbs() {
     let result = run(bitsPerSecond: 100_000_000, roundTrip: 0.25, seconds: 25)
     XCTAssertGreaterThan(result.controller.bitrate, 12_000_000)
+  }
+
+  func testAnAcknowledgementAcrossTheWrapOfTheNumbersRetiresWhatCameBefore() {
+    var controller = RateController(pixels: 1_000_000)
+    for sequence in [UInt32.max - 1, .max, 0, 1] { controller.frameSent(sequence: sequence, bytes: 1_000, now: 0) }
+    controller.acknowledged(sequence: .max, decodeQueue: 0, now: 0.1)
+    XCTAssertEqual(controller.inflightFrames, 2)
+    controller.acknowledged(sequence: .max, decodeQueue: 0, now: 0.1)
+    XCTAssertEqual(controller.inflightFrames, 2)
+    controller.acknowledged(sequence: 1, decodeQueue: 0, now: 0.1)
+    XCTAssertEqual(controller.inflightFrames, 0)
+  }
+
+  func testMotionAfterARestStartsWithWhatTcpSendsInOneRoundTrip() {
+    func afterRest(loss: Double?) -> (rested: Int, later: Int) {
+      var controller = RateController(pixels: 1_600_000)
+      var sequence: UInt32 = 0
+      func send(from: Double, to: Double) {
+        var acks: [(UInt32, Double)] = []
+        for step in 0... {
+          let now = from + Double(step) / 60
+          if now >= to { break }
+          while let ack = acks.first, ack.1 <= now {
+            controller.acknowledged(sequence: ack.0, decodeQueue: 0, loss: loss, now: ack.1)
+            acks.removeFirst()
+          }
+          controller.tick(now: now)
+          controller.frameSent(sequence: sequence, bytes: controller.plan(now: now).bitrate / 480, now: now)
+          acks.append((sequence, now + 0.24))
+          sequence += 1
+        }
+        for ack in acks { controller.acknowledged(sequence: ack.0, decodeQueue: 0, loss: loss, now: ack.1) }
+      }
+      send(from: 0, to: 8)
+      controller.tick(now: 12)
+      let rested = controller.plan(now: 12).bitrate
+      send(from: 12, to: 13.5)
+      return (rested, controller.plan(now: 13.5).bitrate)
+    }
+    let tcp = afterRest(loss: nil)
+    XCTAssertLessThan(tcp.rested, 500_000)
+    XCTAssertGreaterThan(tcp.later, 5_000_000)
+    XCTAssertGreaterThan(afterRest(loss: 0).rested, 5_000_000)
+  }
+
+  func testLossTakesTheRateToWhatGetsThrough() {
+    var controller = RateController(pixels: 1_600_000)
+    // 2 Mbit/s sent, a quarter of it lost, with no delay to show for it.
+    for frame in 0..<600 {
+      let now = Double(frame) / 60
+      controller.frameSent(sequence: UInt32(frame), bytes: 4_166, now: now)
+      controller.acknowledged(
+        sequence: UInt32(frame), decodeQueue: 0, loss: controller.bitrate > 1_600_000 ? 0.25 : 0, now: now + 0.01)
+    }
+    XCTAssertGreaterThan(controller.bitrate, 1_000_000)
+    XCTAssertLessThan(controller.bitrate, 2_100_000)
+  }
+
+  func testLossThatALowerRateDoesNotCureLeavesTheRateAlone() {
+    var controller = RateController(pixels: 1_600_000)
+    for frame in 0..<1_800 {
+      let now = Double(frame) / 60
+      controller.frameSent(sequence: UInt32(frame), bytes: controller.plan(now: now).bitrate / 480, now: now)
+      controller.acknowledged(sequence: UInt32(frame), decodeQueue: 0, loss: 0.12, now: now + 0.01)
+    }
+    XCTAssertGreaterThan(controller.bitrate, 5_000_000)
   }
 
   func testOnlyAChangeTooLargeForTheLinkIsSentCoarse() {

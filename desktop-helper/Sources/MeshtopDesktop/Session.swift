@@ -178,7 +178,8 @@ final class Session {
         if let next = try? JSONDecoder().decode(Configure.self, from: frame.payload) { apply(next) }
       case .ack:
         if let ack = Ack(frame.payload) {
-          controller.acknowledged(sequence: ack.sequence, decodeQueue: Int(ack.decodeQueue), now: now())
+          controller.acknowledged(
+            sequence: ack.sequence, decodeQueue: Int(ack.decodeQueue), loss: ack.loss, now: now())
           tryEncode()
         }
       case .input:
@@ -399,6 +400,12 @@ final class Session {
       changed = key ? encoder.width * encoder.height : changedPixels
       encoder.coarsen(to: controller.finestQp(changedPixels: changed))
       changedPixels = 0
+    }
+    if key {
+      // The quantizer holds its size. Held to the link's rate as well, the encoder pays for it
+      // with a run of almost empty repeats.
+      refining = true
+      encoder.update(bitrate: Refiner.bitrate, fps: refineFps)
     }
     encoder.encode(buffer, micros: micros, key: key) { [weak self, weak encoder, changed] result in
       self?.queue.async {

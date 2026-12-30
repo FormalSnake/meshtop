@@ -105,12 +105,15 @@ public struct Ack: Equatable {
   public var sequence: UInt32
   /// Frames the client holds that it has not decoded yet.
   public var decodeQueue: UInt8
+  /// Share of the packets lost lately, from a hop that sends the video as datagrams.
+  public var loss: Double?
 
   public init?(_ payload: Data) {
     guard payload.count >= Ack.size else { return nil }
     let bytes = [UInt8](payload.prefix(Ack.size))
     sequence = bytes[0..<4].reduce(0) { ($0 << 8) | UInt32($1) }
     decodeQueue = bytes[4]
+    loss = payload.dropFirst(Ack.size).first.map { min(1, Double($0) / 100) }
   }
 }
 

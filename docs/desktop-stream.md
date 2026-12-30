@@ -108,7 +108,7 @@ Viewer to host:
 | type | name | payload |
 |---|---|---|
 | 16 | configure | `{display, viewport: {width, height}, scale, mode, viewOnly, codecs?}` |
-| 17 | ack | 5 bytes: `u32` sequence, `u8` frames waiting in the decoder (255 for more), one per video frame |
+| 17 | ack | 5 or 6 bytes: `u32` sequence, `u8` frames waiting in the decoder (255 for more), and only over datagrams `u8` loss; one per video frame |
 | 18 | input | one input event, below |
 | 19 | keyframe | empty: the viewer lost its decoder state |
 
@@ -158,7 +158,17 @@ stream: a gap is not a lost frame, and nothing refers to the missing picture.
 A viewer decodes every frame it receives, in order, and must not ask for a key
 frame because of a gap. It acknowledges every video frame it receives, also
 one it cannot decode or throws away, with that frame's own number. An
-acknowledgement also covers every earlier frame.
+acknowledgement also covers every earlier frame, in the order they were sent:
+the host looks up the frame with that number, and a number it does not have in
+flight covers nothing. Comparing numbers would go wrong where they wrap.
+
+The loss byte of an acknowledgement is the share of packets lost over about the
+last two seconds, in percent from 0 to 100 (more counts as 100). Only a hop that
+sends the video as datagrams and repairs the loss itself adds it, also when it
+is 0. Such a hop acknowledges a frame after the round trip and the queueing of
+the link, without the time its repairs took. Without the byte the host takes
+the stream to run over TCP all the way. A host that does not know the byte
+ignores it.
 
 Key frames carry their parameter sets (SPS and PPS, for H.265 VPS, SPS and
 PPS) in front of the picture, and `config.codec` is the RFC 6381 string for
@@ -202,8 +212,9 @@ screen.
 
 The stream runs over TCP hops (ssh, usually a WebSocket after that), so a lost
 packet shows up as delay and a frame sent too early waits in a socket buffer
-where it cannot be dropped. The host therefore only encodes a frame when the
-viewer can take it:
+where it cannot be dropped. When the last hop is over datagrams, the
+acknowledgements report its loss. The host only encodes a frame when the viewer
+can take it:
 
 - The viewer acknowledges every frame. A frame's send to ack time, minus the
   lowest seen in the last ten seconds, is the queueing delay.
@@ -212,23 +223,52 @@ viewer can take it:
   picture waits and replaces any older one: late frames are skipped, not
   queued.
 - Bitrate starts at 1.5 Mbit/s. The transfer of a large frame (24,000 bytes or
-  more) measures the link: 70% of it lifts the rate, and 90% of it lowers the
-  rate when the transfer took over 150 ms. The transfer is the delay without
+  more) measures the link: 70% of it lifts the rate (over datagrams by at most a
+  quarter per frame), and 90% of it lowers the rate when the transfer took over
+  150 ms. The transfer is the delay without
   the round trip, and the round trip is only taken from frames sent with at
   most 3,000 bytes in flight, themselves included: a larger frame's delay
   holds its own transfer. When there was none in the last ten seconds, the
   round trip counts as 0 for lifting the rate and as the last known one for
-  lowering it. The rate is the lower of two: the frame's bytes over the time
+  lowering it, or as 100 ms when none was ever measured. For lowering it over
+  TCP, the round trip counts once for every round TCP needs: with A the bytes in
+  flight when the frame was sent and W the window below, log2(A/W + 1) rounded
+  up, and at least 1. The rate is the lower of two: the frame's bytes over the time
   since the previous acknowledgement, and all bytes in flight when it was sent
   over the time since then. A large frame whose transfer took 50 ms or less
   also counts as any other for the queueing delay; a slower one does not.
-- While the queueing delay stays under 30 ms the rate grows by a
-  quarter per step, and by 5% near the rate the link last failed to carry.
-  Over 100 ms it drops to 75%, or to 90% of what was acknowledged in the last
-  second when that is lower, but never by more than half.
+- While the queueing delay stays under 30 ms, the excess loss under 5% and at
+  least 70% of the rate is in use, the rate grows by a quarter per step, and by 5% near
+  the rate the link last failed to carry. Over 100 ms it drops to 75%, or to 85%
+  of the rate at which bytes were acknowledged when that is lower, but never by
+  more than half. That rate is taken over the last second, or over the time
+  since something has been in flight without a pause, less the base delay, when
+  that is shorter. It is left out when that time is 100 ms or less, or when less
+  than half the rate was sent in it. For three seconds after a large frame
+  measured the link, 90% of that measurement takes its place.
+- Excess loss is the reported loss minus the link's own. Over 10% of it the
+  queueing delay is not looked at: the rate drops to what got through, the bytes
+  acknowledged in the last second times one minus the loss, when that is lower,
+  but never by more than half. This happens no sooner than a second after any
+  other drop. Three seconds after such a drop, which is also the earliest for
+  the next one, the loss is compared: when it is still over 90% of what it was,
+  a lower rate does not cure it. It becomes the link's own loss, up to 15%, and
+  the rate goes back to what it was before the drop.
+  The own loss starts at 0 and follows any lower loss down.
+- TCP goes back to about ten packets when it rests and doubles that every round
+  trip, so on a long link the first large change after a rest arrives in bursts
+  with a still picture between them. The host keeps an estimate W of that
+  window. It starts at 14,000 bytes, grows by the bytes of an acknowledged frame
+  that was sent with more than W/2 in flight (itself included), and halves, down
+  to 14,000, for every base delay plus 200 ms in which it did not grow. The
+  encoder's bitrate and the size of a large change are held to what that window
+  sends in 200 ms, W * (2^(0.2/base delay) - 1), when that is below the rate,
+  with 50 ms for an unknown base delay. The frame rate and the picture's size
+  still follow the rate itself. None of this applies over datagrams.
 - When the bitrate is too low for the size, the frame rate steps down
   (60, 30, 20, 15, 10), then the picture (1, 0.75, 0.5). A picture that stands
-  still goes back to full size. A viewer whose decoder queue grows gets a lower
+  still for half a second goes back to full size at once, unless the size
+  changed less than a second ago. A viewer whose decoder queue grows gets a lower
   frame rate.
 - A change that is too large for the link (a new page, a switched window) is
   encoded coarsely, so that it arrives within about a third of a second.
@@ -243,7 +283,8 @@ viewer can take it:
 - A picture the encoder dropped is encoded again, unless a newer one went to
   the encoder since. A dropped key frame is owed for the newest picture.
 
-The repeats run with an encoder bitrate of 30 Mbit/s, and are paced by the
+The repeats and key frames run with an encoder bitrate of 30 Mbit/s. The coarse
+quantizer bounds the size of a key frame, and the repeats are paced by the
 acknowledgements alone. The low-latency encoder pays for a frame over its
 budget by sending almost empty frames, or none, for as long as the excess
 lasts. Held to the link's rate it does that right after a large change, and a

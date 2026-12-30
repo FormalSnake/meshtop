@@ -3,7 +3,8 @@ import Foundation
 /// Decides how much video to send from what the viewer acknowledges.
 ///
 /// The stream rides TCP hops (ssh, a WebSocket, maybe a tunnel), so a link that is too slow shows
-/// up as acknowledgements that come back later, never as loss. The controller keeps the bytes in
+/// up as acknowledgements that come back later. Only a hop over datagrams reports loss, which its
+/// sender repairs. The controller keeps the bytes in
 /// flight under what the link carries in about a tenth of a second: a frame that would exceed
 /// that is not encoded at all, so delay stays bounded instead of building a backlog.
 public struct RateController {
@@ -32,12 +33,23 @@ public struct RateController {
   public private(set) var bitrate: Int
   public private(set) var baseDelay: Double?
 
+  /// TCP starts with ten packets, also after a rest, and doubles that every round trip.
+  static let firstWindow = 14_000.0
+  /// Stands in for a round trip that was never measured.
+  static let likelyRoundTrip = 0.1
+
   private var pixels: Int
   private let maxFps: Int
   private var fpsCap: Int
   /// `ahead`: bytes in flight once the frame was sent, itself included.
   private var inflight: [(sequence: UInt32, bytes: Int, ahead: Int, sentAt: Double)] = []
   private var inflightBytes = 0
+  /// What TCP was last seen to send in one round trip.
+  private var window = (bytes: RateController.firstWindow, usedAt: -Double.infinity)
+  /// The video goes over datagrams, whose sender has no such window.
+  private var datagrams = false
+  /// Since when something has been in flight without a pause.
+  private var busySince = -Double.infinity
   private var delaySamples: [(at: Double, delay: Double)] = []
   private var smoothedDelay: Double?
   private var probes: [(at: Double, delay: Double)] = []
@@ -46,6 +58,10 @@ public struct RateController {
   private var acked: [(at: Double, bytes: Int)] = []
   private var sent: [(at: Double, bytes: Int)] = []
   private var slowStart = true
+  /// The share of packets the link loses at any rate.
+  private var ownLoss = 0.0
+  /// The last decrease for loss, and the loss and the bitrate it started from.
+  private var lossCut: (at: Double, loss: Double, bitrate: Int)?
   /// What the last large frame's transfer measured, in bits per second.
   private var measured: (at: Double, rate: Double)?
   private var lastAckAt = -Double.infinity
@@ -74,32 +90,31 @@ public struct RateController {
   public var inflightFrames: Int { inflight.count }
 
   public mutating func frameSent(sequence: UInt32, bytes: Int, now: Double) {
+    if inflight.isEmpty { busySince = now }
     inflightBytes += bytes
     inflight.append((sequence, bytes, inflightBytes, now))
     sent.append((now, bytes))
     trim(&sent, now: now, window: 1)
   }
 
-  public mutating func acknowledged(sequence: UInt32, decodeQueue: Int, now: Double) {
-    var delay: Double?
-    var bytes = 0
-    var ahead = 0
+  public mutating func acknowledged(sequence: UInt32, decodeQueue: Int, loss: Double? = nil, now: Double) {
+    datagrams = loss != nil
+    noteDecodeQueue(decodeQueue, now: now)
+    // Found by its own number: numbers wrap, so an older frame can have the larger one.
+    guard let index = inflight.firstIndex(where: { $0.sequence == sequence }) else { return }
+    let (_, bytes, ahead, sentAt) = inflight[index]
+    let delay = now - sentAt
     let previousAck = lastAckAt
     lastAckAt = now
-    while let first = inflight.first, first.sequence <= sequence {
-      inflight.removeFirst()
-      inflightBytes -= first.bytes
-      acked.append((now, first.bytes))
-      if first.sequence == sequence {
-        delay = now - first.sentAt
-        bytes = first.bytes
-        ahead = first.ahead
-      }
+    for frame in inflight[...index] {
+      inflightBytes -= frame.bytes
+      acked.append((now, frame.bytes))
     }
+    inflight.removeSubrange(...index)
     trim(&acked, now: now, window: 1)
-    noteDecodeQueue(decodeQueue, now: now)
-    guard let delay else { return }
 
+    let window = self.window
+    if Double(ahead) > window.bytes / 2 { self.window = (min(1e8, window.bytes + Double(bytes)), now) }
     if ahead <= RateController.probeBytes { probes.append((now, delay)) }
     probes.removeAll { now - $0.at > 10 }
     let freshRoundTrip = probes.map(\.delay).min()
@@ -116,14 +131,18 @@ public struct RateController {
         return min(Double(bytes) / alone, Double(ahead) / max(sinceSent, 0.004)) * 8
       }
       // Without a recent round trip the rate is only raised on what is certain, and only lowered
-      // on what the last known one does not explain.
+      // on what the last known one does not explain. More than TCP sends at once takes several.
       let atLeast = linkRate(roundTrip: freshRoundTrip ?? 0)
       if atLeast * 0.7 > Double(bitrate) {
-        bitrate = min(ceiling, Int(atLeast * 0.7))
+        // Over datagrams the acknowledgement is a forecast, which misses the queue the frame itself
+        // makes.
+        let most = datagrams ? Double(bitrate) * 1.25 : .infinity
+        bitrate = min(ceiling, Int(min(atLeast * 0.7, most)))
         return
       }
       let transfer = Double(bytes * 8) / atLeast
-      let likely = linkRate(roundTrip: roundTrip ?? 0)
+      let rounds = datagrams ? 1 : max(1, log2(Double(ahead) / window.bytes + 1).rounded(.up))
+      let likely = linkRate(roundTrip: (roundTrip ?? RateController.likelyRoundTrip) * rounds)
       // Shorter ones are mostly jitter.
       if Double(bytes * 8) / likely > 0.15 {
         measured = (now, likely)
@@ -138,10 +157,17 @@ public struct RateController {
     let smoothed = smoothedDelay.map { $0 * 0.75 + delay * 0.25 } ?? delay
     smoothedDelay = smoothed
     let queueing = smoothed - (baseDelay ?? smoothed)
-    if queueing > 0.1 {
+    let excessLoss = noteLoss(loss ?? 0, now: now)
+    if let loss, excessLoss > 0.1 {
+      // A buffer too short to show as delay: what the link does not carry is dropped.
+      let through = rate(acked, now: now, window: 1) * (1 - loss)
+      guard now - lastDecrease > 1, lossCut == nil, through < Double(bitrate) else { return }
+      lossCut = (now, loss, bitrate)
+      lower(to: max(through, Double(bitrate) * 0.5), now: now)
+    } else if queueing > 0.1 {
       decrease(now: now)
-    } else if queueing < 0.03, now - lastDecrease > 1, now - lastIncrease >= 0.25,
-      rate(sent, now: now, window: 0.5) >= Double(bitrate) * 0.5
+    } else if queueing < 0.03, excessLoss < 0.05, now - lastDecrease > 1, now - lastIncrease >= 0.25,
+      rate(sent, now: now, window: 0.5) >= Double(bitrate) * 0.7
     {
       let quick = slowStart || Double(bitrate) < knee * 0.85
       bitrate = min(ceiling, quick ? Int(Double(bitrate) * 1.25) : Int(Double(bitrate) * 1.05) + 20_000)
@@ -151,6 +177,12 @@ public struct RateController {
 
   /// Call a few times a second: catches a link that stopped acknowledging altogether.
   public mutating func tick(now: Double) {
+    // TCP gives up half of a window it does not fill for as long as a retransmission would take.
+    let patience = (baseDelay ?? 0.05) + 0.2
+    if now - window.usedAt > patience {
+      let halvings = min(20, ((now - window.usedAt) / patience).rounded(.down))
+      window = (max(RateController.firstWindow, window.bytes * pow(0.5, halvings)), now)
+    }
     guard let oldest = inflight.first else { return }
     // A key frame takes its time on a slow link; only what the rate does not explain is a stall.
     let expected = Double(inflightBytes * 8) / Double(bitrate)
@@ -173,7 +205,7 @@ public struct RateController {
   /// within about a third of a second. The repeats that follow bring the detail.
   public func finestQp(changedPixels: Int) -> Int {
     // Measured on pages of text: 0.175 bytes per pixel at 22, half of that for every 7 more.
-    let excess = Double(changedPixels) * 0.175 / (Double(bitrate) / 8 * 0.35)
+    let excess = Double(changedPixels) * 0.175 / (Double(available) / 8 * 0.35)
     guard excess > 1 else { return RateController.finestQp }
     return min(42, 22 + Int(7 * log2(excess)))
   }
@@ -186,16 +218,27 @@ public struct RateController {
       scaleCandidate = nil
     } else if scaleCandidate?.scale != wanted {
       scaleCandidate = (wanted, now)
-    } else if let candidate = scaleCandidate,
-      now - candidate.since >= (still ? 0.5 : wanted < scale ? 2 : 5), now - lastScaleChange >= (still ? 1 : 4)
+    }
+    if let candidate = scaleCandidate, now - candidate.since >= (still ? 0 : wanted < scale ? 2 : 5),
+      now - lastScaleChange >= (still ? 1 : 4)
     {
       scale = wanted
       scaleCandidate = nil
       lastScaleChange = now
     }
     let possible = framesPerSecond(at: scale)
+    let bitrate = available
     let ladder = [60, 30, 20, 15].first { Double($0) <= possible * 1.1 } ?? 10
     return Plan(bitrate: bitrate, fps: min(ladder, fpsCap), scale: scale)
+  }
+
+  /// The bitrate, held to what TCP sends in a fifth of a second while its window doubles every
+  /// round trip: more only waits in the socket, and the viewer gets it in bursts with a still
+  /// picture between them.
+  private var available: Int {
+    if datagrams { return bitrate }
+    let soon = window.bytes * (pow(2, 0.2 / (baseDelay ?? 0.05)) - 1)
+    return max(RateController.floor, Int(min(Double(bitrate), soon * 8 / 0.2)))
   }
 
   private func framesPerSecond(at scale: Double) -> Double {
@@ -205,14 +248,30 @@ public struct RateController {
   private mutating func decrease(now: Double) {
     guard now - lastDecrease > max(0.3, 2 * (smoothedDelay ?? 0.15)) else { return }
     var next = Double(bitrate) * 0.75
+    // The time before the first acknowledgement after a rest is not the link's doing.
+    let busy = min(1, now - busySince - (baseDelay ?? 0))
     if let measured, now - measured.at < 3 {
       next = min(next, measured.rate * 0.9)
-    } else if rate(sent, now: now, window: 1) >= Double(bitrate) * 0.5 {
+    } else if busy > 0.1, rate(sent, now: now, window: busy) >= Double(bitrate) * 0.5 {
       // What got through while the link was the limit is the link's rate. With a large frame
       // still on its way nothing got through yet, which says nothing.
-      next = min(next, max(Double(bitrate) * 0.5, rate(acked, now: now, window: 1) * 0.9))
+      next = min(next, max(Double(bitrate) * 0.5, rate(acked, now: now, window: busy) * 0.85))
     }
     lower(to: next, now: now)
+  }
+
+  /// Returns the loss beyond the link's own: what a lower rate did not cure is not a full buffer.
+  private mutating func noteLoss(_ loss: Double, now: Double) -> Double {
+    // The loss is reported over two seconds, so an earlier look still holds the higher rate.
+    if let cut = lossCut, now - cut.at > 3 {
+      if loss > cut.loss * 0.9 {
+        ownLoss = min(0.15, loss)
+        bitrate = max(bitrate, cut.bitrate)
+      }
+      lossCut = nil
+    }
+    ownLoss = min(ownLoss, loss)
+    return loss - ownLoss
   }
 
   private mutating func lower(to next: Double, now: Double) {
