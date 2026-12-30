@@ -100,10 +100,9 @@ final class Session {
         CGRequestScreenCaptureAccess()
         return self.refuse("screen_recording", displays: Displays.list().map(\.info))
       }
-      // A session switched to the background by fast user switching is not drawn at all.
+      // Screen Sharing can draw a virtual display while another account owns the console.
       let onConsole = (CGSessionCopyCurrentDictionary() as? [String: Any])?[kCGSessionOnConsoleKey as String] as? Bool
-      guard self.synthetic || onConsole == true else { return self.refuse("not_on_screen") }
-      if !self.synthetic { self.wake = DisplayWake() }
+      if !self.synthetic, onConsole == true { self.wake = DisplayWake() }
       self.displays = self.currentDisplays()
       guard !self.displays.isEmpty else { return self.refuse("no_display") }
       self.send(encodeJSON(.hello, Hello(version: protocolVersion, displays: self.displays.map(\.info))))

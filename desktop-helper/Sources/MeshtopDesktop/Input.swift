@@ -42,7 +42,7 @@ final class InputInjector {
     else { return }
     event.flags = flags
     if clicks > 0 { event.setIntegerValueField(.mouseEventClickState, value: clicks) }
-    event.post(tap: .cghidEventTap)
+    event.post(tap: .cgSessionEventTap)
   }
 
   func wheel(deltaX: Double, deltaY: Double) {
@@ -54,7 +54,7 @@ final class InputInjector {
         wheel3: 0)
     else { return }
     event.flags = flags
-    event.post(tap: .cghidEventTap)
+    event.post(tap: .cgSessionEventTap)
   }
 
   var commandDown: Bool { flags.contains(.maskCommand) }
@@ -77,7 +77,7 @@ final class InputInjector {
   private func post(key: CGKeyCode, down: Bool) {
     guard let event = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: down) else { return }
     event.flags = flags
-    event.post(tap: .cghidEventTap)
+    event.post(tap: .cgSessionEventTap)
   }
 
   /// Types text that has no key code, such as what a phone's keyboard composes.
@@ -96,7 +96,7 @@ final class InputInjector {
           guard let event = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: down) else { continue }
           event.flags = []
           event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
-          event.post(tap: .cghidEventTap)
+          event.post(tap: .cgSessionEventTap)
         }
       }
     }

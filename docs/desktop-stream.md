@@ -54,8 +54,10 @@ only asked for when a viewer is not view only. View only is enforced in the
 helper: it drops input from a viewer that asked for it, whatever that viewer
 sends.
 
-While a viewer watches, the helper wakes the displays and keeps them awake, as
-a VNC server does: a sleeping display is not drawn and cannot be captured.
+Only the console session wakes the displays and keeps them awake. Screen
+Sharing can give a second login its own virtual display. ScreenCaptureKit
+captures that display in the login's GUI domain and input goes to the same
+session through the Quartz session event tap.
 
 ### The prompt macOS repeats
 
@@ -253,8 +255,8 @@ cannot request it. Text and clipboard events above 64 KiB of UTF-8 are ignored.
 An optional `n` numbers the event for latency measurement.
 
 `unavailable.reason`: `screen_recording` (the switch is off; `displays` is
-sent so a VNC viewer can still crop to one), `not_on_screen` (the account's
-session is in the background), `no_desktop_session`, `helper_missing`,
+sent so a VNC viewer can still crop to one), `not_on_screen` (Linux stopped
+drawing the session), `no_desktop_session`, `helper_missing`,
 `helper_failed`, `unsupported_os`, `no_display`, `capture`, `capture_stopped`,
 `encoder`, `recording_consent` (someone at the Mac declined the repeated
 prompt). `detail` is the system's own words for `capture` and
